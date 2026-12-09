@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import sys
 import threading
 from collections.abc import Callable
@@ -359,3 +360,46 @@ def test_monitor_reports_optional_dependency_install_hint(monkeypatch: pytest.Mo
         # When / Then
         with pytest.raises(AgentStateError, match=r"codex-memory-agent\[notebook\]"):
             agent.monitor()
+
+
+@pytest.mark.parametrize("target", ["items", "categories"])
+@pytest.mark.parametrize("query", ["pre-flight", "owner's", '"checklist'])
+def test_invalid_fts_query_can_retry_as_literal(tmp_path: Path, target: str, query: str) -> None:
+    original = "The owner's pre-flight \"checklist"
+    with TaxonomyAgent(MemoryDrivenConnection()) as agent:
+        agent.prepare([original], "Group work", directory=tmp_path)
+        agent._handle_tool(
+            "edit_categories",
+            {
+                "expected_revision": 0,
+                "actions": [
+                    {
+                        "action": "create",
+                        "category_ids": [],
+                        "expected_versions": [],
+                        "categories": [{"name": "Safety", "definition": original}],
+                        "evidence_ids": [1],
+                        "reason": "Use the original item as evidence.",
+                    }
+                ],
+            },
+        )
+        status = agent._handle_tool("memory_status", {})
+        request = {"target": target, "query": query, "mode": "fts"}
+        error = agent._handle_tool("search_memory", request)
+        assert 'mode="literal"' in str(error["error"])
+        assert error["status"] == status
+        assert agent._seen_items == set()
+
+        literal = agent._handle_tool("search_memory", {**request, "mode": "literal"})
+        assert len(rows(literal["rows"])) == 1
+        valid_fts = agent._handle_tool("search_memory", {**request, "query": "checklist"})
+        assert valid_fts["rows"] == literal["rows"]
+
+
+def test_unavailable_fts_table_is_not_a_query_error(tmp_path: Path) -> None:
+    with TaxonomyAgent(MemoryDrivenConnection()) as agent:
+        agent.prepare(["checklist"], "Group work", directory=tmp_path)
+        agent._memory().db.execute("DROP TABLE item_search")
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            agent._handle_tool("search_memory", {"mode": "fts", "query": "checklist"})
