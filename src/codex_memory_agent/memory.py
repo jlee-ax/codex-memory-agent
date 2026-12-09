@@ -176,6 +176,11 @@ class TaxonomyMemory:
             )
         }
 
+    @synchronized
+    def exports_with_snapshot(self) -> tuple[Record, Record]:
+        """Read exports and completion state under the same memory lock."""
+        return self.exports(), self.snapshot()
+
     @staticmethod
     def tools() -> list[Record]:
         """Return JSON tool definitions for a model or another tool client."""

@@ -403,3 +403,57 @@ def test_unavailable_fts_table_is_not_a_query_error(tmp_path: Path) -> None:
         agent._memory().db.execute("DROP TABLE item_search")
         with pytest.raises(sqlite3.OperationalError, match="no such table"):
             agent._handle_tool("search_memory", {"mode": "fts", "query": "checklist"})
+
+
+def test_results_keeps_assignments_and_completion_in_one_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    release = threading.Event()
+
+    class GatedConnection(MemoryDrivenConnection):
+        def run_turn(
+            self,
+            prompt: str,
+            dynamic_tools: list[Message],
+            tool_handler: Callable[[str, Message], JSON],
+            model: str | None = None,
+            timeout: float = 300,
+            cancel_event: threading.Event | None = None,
+            on_event: Callable[[Message], None] | None = None,
+        ) -> str:
+            self.entered.set()
+            assert release.wait(timeout=5)
+            return super().run_turn(
+                prompt, dynamic_tools, tool_handler, model, timeout, cancel_event, on_event
+            )
+
+    connection = GatedConnection()
+    with TaxonomyAgent(connection) as agent:
+        agent.start(["Write reports"], "Group writing", directory=tmp_path)
+        try:
+            assert connection.entered.wait(timeout=5)
+            status = agent.status
+
+            def finish_before_separate_status_read() -> Message:
+                # The old results() exported rows before it called status().
+                # Let the real worker finish exactly at that boundary.
+                release.set()
+                assert agent._future is not None
+                agent._future.result(timeout=5)
+                return status()
+
+            with monkeypatch.context() as patch:
+                patch.setattr(agent, "status", finish_before_separate_status_read)
+                result = agent.results()
+
+            assert rows(result["assignments"])[0]["category_id"] is None
+            assert mapping(result["status"])["complete"] is False
+            assert mapping(result["status"])["pending"] == 1
+            assert result["k"] == 0
+        finally:
+            release.set()
+
+        final = agent.wait(timeout=5)
+        assert mapping(final["status"])["complete"] is True
+        assert rows(final["assignments"])[0]["category_id"] is not None
+        assert final["k"] == 1
