@@ -370,7 +370,25 @@ class TaxonomyMemory:
                     isinstance(target, str) and isinstance(mode, str) and (target, mode) in queries,
                     "Unknown search target or mode",
                 )
-                return self._select(queries[target, mode], (arguments["query"],), arguments)
+                try:
+                    return self._select(queries[target, mode], (arguments["query"],), arguments)
+                except sqlite3.OperationalError as error:
+                    # MATCH can interpret hyphenated terms as column references.
+                    # Leave other SQLite failures on the normal transport error path.
+                    detail = str(error)
+                    if (
+                        mode == "fts"
+                        and error.sqlite_errorcode == sqlite3.SQLITE_ERROR
+                        and (
+                            detail.startswith(("fts5: syntax error", "no such column:"))
+                            or detail == "unterminated string"
+                        )
+                    ):
+                        raise MemoryConflict(
+                            'Invalid FTS search query. Retry with mode="literal" to search '
+                            "for the original text, or use valid FTS5 syntax."
+                        ) from error
+                    raise
             case "read_categories":
                 ids = arguments.get("category_ids", [])
                 require(
