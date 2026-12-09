@@ -127,11 +127,17 @@ class TaxonomyAgent:
         ).hexdigest()[:24]
         destination = Path(directory).expanduser().resolve()
         destination.mkdir(parents=True, exist_ok=True)
-        if self.memory is not None:
-            self.memory.close()
-        self.database = destination / f"{digest}.sqlite3"
-        self.memory = TaxonomyMemory(self.database)
-        self.memory.ingest(originals)
+        database = destination / f"{digest}.sqlite3"
+        candidate = TaxonomyMemory(database)
+        try:
+            candidate.ingest(originals)
+            if self.memory is not None:
+                self.memory.close()
+        except BaseException:
+            candidate.close()
+            raise
+        self.database = database
+        self.memory = candidate
         self._prompt = prompt
         self._future = None
         self._turns = self._tool_calls = 0

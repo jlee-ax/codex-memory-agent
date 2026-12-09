@@ -4,11 +4,12 @@ import sqlite3
 import sys
 import threading
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 
-from codex_memory_agent import AgentStateError, TaxonomyAgent
+from codex_memory_agent import AgentStateError, MemoryConflict, TaxonomyAgent
 from codex_memory_agent.transport import JSON, CodexConnection, Message, TurnCancelled
 
 
@@ -199,6 +200,42 @@ def test_changed_input_gets_separate_empty_taxonomy(
         assert state["pending"] == 1
         assert state["active_categories"] == 0
         assert state["k"] == 0
+
+
+@pytest.mark.parametrize(
+    "failure,error,message",
+    [
+        ("open", sqlite3.OperationalError, "unable to open database file"),
+        ("ingest", MemoryConflict, "Dataset fingerprint mismatch"),
+    ],
+)
+def test_failed_prepare_keeps_previous_job(
+    tmp_path: Path, failure: str, error: type[Exception], message: str
+) -> None:
+    with TaxonomyAgent(MemoryDrivenConnection()) as probe:
+        probe.prepare(["Write manuals"], "Group writing", directory=tmp_path)
+        candidate = probe.database
+        assert candidate is not None
+    if failure == "open":
+        candidate.rename(candidate.with_suffix(".saved"))
+        candidate.mkdir()  # A directory occupies the expected database path.
+    else:
+        with closing(sqlite3.connect(candidate)) as db, db:
+            db.execute("UPDATE state SET fingerprint='different-dataset'")
+
+    with TaxonomyAgent(MemoryDrivenConnection()) as agent:
+        previous = agent.run(["Write reports"], "Group writing", directory=tmp_path)
+        previous_path = agent.database
+        with pytest.raises(error, match=message):
+            agent.prepare(["Write manuals"], "Group writing", directory=tmp_path)
+
+        assert agent.status() == previous["status"]
+        assert agent.results() == previous
+        assert agent.wait() == previous
+        assert agent.database == previous_path
+        recovered = agent.prepare(["Write letters"], "Group writing", directory=tmp_path)
+        assert recovered["pending"] == 1
+        assert agent.database != previous_path
 
 
 def test_wait_propagates_stall_without_claiming_completion(tmp_path: Path) -> None:
