@@ -60,6 +60,19 @@ The controller handles empty-queue state transitions and stops after three turns
 | `assign_items` | Assignment/review at an exact active category version |
 | `review_control` | Begin review, finalize, or reopen |
 
+
+### Search mode and retry behavior
+
+Use `literal` for text copied from a record, including punctuation, or `fts` for an intentional SQLite FTS5 expression. To find the exact substring `well-being` in original items, call `search_memory` with:
+
+```json
+{"target":"items","mode":"literal","query":"well-being"}
+```
+
+Literal mode is case-sensitive. For an FTS5 phrase query, you can instead pass `{"target":"items","mode":"fts","query":"\"well-being\""}`. The quoted FTS5 query searches for a token phrase, not the exact punctuation. The `categories` target searches active category names and definitions.
+
+When the agent reports `Invalid FTS search query`, keep the same `target` and original query text, set `mode` to `literal`, and restart at offset zero. This error means the query failed, not that there were zero matches. If FTS operators are intentional, fix the FTS5 expression instead. Other database errors are not treated as syntax retries.
+
 Pages contain at most 200 records and normally fit a 60,000-character serialized budget. A single oversized record is returned whole and flagged; callers must prepare sensible record boundaries. Batch size guides model context and does not enforce a total input or category limit.
 
 One agent owns one writer job. SQLite serializes transactions; revision checks reject conflicting taxonomy edits. This is not a distributed worker scheduler. Resume identity includes exact sorted unique text and prompt. Arbitrarily changing an existing dataset is intentionally rejected; start a new memory instead.
