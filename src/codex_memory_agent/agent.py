@@ -272,7 +272,9 @@ class TaxonomyAgent:
         return "paused"
 
     def status(self) -> Record:
-        status = self._memory().snapshot()
+        return self._with_runtime_status(self._memory().snapshot())
+
+    def _with_runtime_status(self, status: Record) -> Record:
         status.update(
             {
                 "running": self.running,
@@ -360,8 +362,8 @@ class TaxonomyAgent:
         return self.status()
 
     def results(self) -> Record:
-        result = self._memory().exports()
-        status = self.status()
+        result, snapshot = self._memory().exports_with_snapshot()
+        status = self._with_runtime_status(snapshot)
         result["status"] = status
         occupied = {
             _integer(row["category_id"])
