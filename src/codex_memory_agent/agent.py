@@ -9,6 +9,7 @@ import threading
 from collections import Counter
 from collections.abc import Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from html import escape
 from pathlib import Path
 from types import TracebackType
@@ -99,6 +100,7 @@ class TaxonomyAgent:
 
     @property
     def closed(self) -> bool:
+        """Whether this agent has been retired and cannot be reused."""
         return self._closed
 
     @property
@@ -385,16 +387,26 @@ class TaxonomyAgent:
         return result
 
     def close(self) -> None:
-        """Release this agent's connection, worker and memory; do not stop Jupyter."""
+        """Release owned resources without stopping Jupyter.
+
+        If cancellation times out while a job is still running, leave its resources
+        intact so the caller can retry. Once the worker stops, attempt all cleanup
+        even if one resource raises. A retired agent cannot be reused; cleanup
+        errors still propagate to the caller.
+        """
         if self.closed:
             return
         try:
             if self.running:
                 self.stop()
         finally:
-            if self._own_connection:
-                self.connection.close()
-            self._executor.shutdown(wait=True, cancel_futures=True)
-            if self.memory is not None:
-                self.memory.close()
-            self._closed = True
+            # A timed-out worker may still need its connection and SQLite memory.
+            # Do not turn the bounded stop into an unbounded executor shutdown.
+            if not self.running:
+                self._closed = True
+                with ExitStack() as cleanup:
+                    if self.memory is not None:
+                        cleanup.callback(self.memory.close)
+                    cleanup.callback(self._executor.shutdown, wait=True, cancel_futures=True)
+                    if self._own_connection:
+                        self.connection.close()
