@@ -70,9 +70,22 @@ async function readCreationReceipt(read, pr, cmd, candidate, approvalComment) {
     'CREATION_RECEIPT_INVALID');
   return receipt;
 }
-function checkBotAuthor(commit, cmd, candidate) {
-  requireEvidence(commit?.sha === cmd.head && bot(commit.author) && bot(commit.committer),
+// GraphQL createCommitOnBranch derives the author from the authenticated
+// caller, while GitHub signs web-style commits. Permit only that known signing
+// identity or the bot itself, and require GitHub's REST verification evidence.
+function checkCommitAttribution(display) {
+  requireEvidence(bot(display?.author) && display.author.type === 'Bot',
     'COMMIT_NOT_BOT_AUTHORED');
+  const signer = display.committer;
+  requireEvidence((bot(signer) && signer.type === 'Bot')
+    || (signer?.id === 19864447 && signer.login === 'web-flow' && signer.type === 'User'),
+  'COMMIT_SIGNER_NOT_TRUSTED');
+  requireEvidence(display.commit?.verification?.verified === true
+    && display.commit.verification.reason === 'valid', 'COMMIT_SIGNATURE_NOT_VALID');
+}
+function checkBotAuthor(commit, cmd, candidate) {
+  requireEvidence(commit?.sha === cmd.head, 'COMMIT_NOT_BOT_AUTHORED');
+  checkCommitAttribution(commit);
   requireEvidence(commit.commit?.tree?.sha === candidate.tree, 'HEAD_CANDIDATE_TREE_MISMATCH');
 }
 function safePath(path) {
@@ -158,5 +171,5 @@ async function validateMerge({ env, event, get, now }) {
 async function validateMainRules(get) {
   return checkRules(path => get(C.ROOT + path));
 }
-module.exports = { validateMerge, validateMainRules, checkBotPR, checkBotAuthor, checkSafeFiles, parseCandidateBody, creationReceiptBody, checkCreationReceipt, readCreationReceipt, verifyCandidateTreeProof, checkRules,
+module.exports = { validateMerge, validateMainRules, checkBotPR, checkBotAuthor, checkCommitAttribution, checkSafeFiles, parseCandidateBody, creationReceiptBody, checkCreationReceipt, readCreationReceipt, verifyCandidateTreeProof, checkRules,
   checkAuthenticChecks, constants: { BOT, ACTIONS_ID, RULESET_ID, RULESET_UPDATED, REQUIRED, PULL_PARAMETERS } };

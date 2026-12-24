@@ -2,7 +2,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
-const { validateCandidate, verifyCandidateContext, validateCandidateTree } = require('./grace-candidate-gate.cjs');
+const { validateCandidate, verifyCandidateContext, validateCandidateTree, loadCandidateAdditions } = require('./grace-candidate-gate.cjs');
 const ROOT = '/repos/jlee-ax/codex-memory-agent';
 const OWNER = { id: 298689536, login: 'jlee-ax' };
 const BASE = 'a'.repeat(40), OLD = 'b'.repeat(40), TREE = 'c'.repeat(40), NONCE = 'd'.repeat(32);
@@ -115,3 +115,22 @@ for (const title of ['Review @example', 'Fix #123', 'Review <markup>', 'Review h
     await assert.rejects(validateCandidate(f), { message: 'TITLE_INVALID' });
   });
 }
+
+test('immutable additions return exact bytes as canonical standard base64', async () => {
+  const f = fixture();
+  const canonical = bytes.toString('base64');
+  blob(f).content = canonical.slice(0,4) + '\n' + canonical.slice(4) + '\n';
+  assert.deepEqual(await loadCandidateAdditions({ get: f.get, base: BASE, tree: TREE, manifest: MANIFEST }),
+    [{ path: PATH, contents: canonical }]);
+  assert.equal(f.reads.length, 4);
+});
+for (const [name, mutate, manifest, code] of [
+  ['noncanonical blob', f => blob(f).content += '=', MANIFEST, 'BLOB_CONTENT_MISMATCH'],
+  ['changed blob', f => blob(f).content = Buffer.from('abcde').toString('base64'), MANIFEST, 'BLOB_CONTENT_MISMATCH'],
+  ['changed manifest', () => {}, 'f'.repeat(64), 'MANIFEST_MISMATCH'],
+  ['out-of-scope path', f => newTree(f).tree.at(-1).path = 'config.py', MANIFEST, 'CHANGE_NOT_ALLOWED'],
+]) test('additions fail closed: ' + name, async () => {
+  const f = fixture();
+  mutate(f);
+  await assert.rejects(loadCandidateAdditions({ get:f.get, base:BASE, tree:TREE, manifest }), { message:code });
+});

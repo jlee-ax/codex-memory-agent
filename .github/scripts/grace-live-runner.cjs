@@ -15,6 +15,8 @@ const SHA = /^[a-f0-9]{40}$/;
 const LIVE_BRANCH = /^grace\/candidate-[a-f0-9]{32}$/;
 const MINT_PATH = '/app/installations/' + INSTALLATION_ID + '/access_tokens';
 const REVOKE_PATH = '/installation/token';
+const GRAPHQL = '/graphql';
+const CREATE_COMMIT = 'mutation GraceCommit($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { clientMutationId commit { oid signature { isValid state wasSignedByGitHub } } ref { name target { oid } } } }';
 
 class LiveError extends Error {}
 function requireLive(condition, code) {
@@ -38,6 +40,7 @@ function nativeGates() {
   const merge = require('./grace-merge-gate.cjs');
   return {
     validateCandidate: candidate.validateCandidate,
+    loadCandidateAdditions: candidate.loadCandidateAdditions,
     verifyCandidateContext: candidate.verifyCandidateContext,
     validateMerge: merge.validateMerge,
     validateMainRules: merge.validateMainRules,
@@ -68,6 +71,31 @@ function jwtForApp(key, now=Date.now) {
   const sig=crypto.sign('RSA-SHA256',Buffer.from(message),key).toString('base64url');
   return message+'.'+sig;
 }
+function checkGraphqlRequest(body) {
+  const input=body?.variables?.input;
+  const additions=input?.fileChanges?.additions;
+  const isExact=(obj,keys)=>obj&&typeof obj==='object'&&!Array.isArray(obj)&&
+    Object.keys(obj).sort().join(',')===keys.slice().sort().join(',');
+  requireLive(isExact(body,['query','variables'])&&body.query===CREATE_COMMIT &&
+    isExact(body.variables,['input'])&&isExact(input,['branch','expectedHeadOid','clientMutationId','fileChanges','message']) &&
+    isExact(input.branch,['repositoryNameWithOwner','branchName'])&&input.branch.repositoryNameWithOwner===REPO &&
+    isBranch(input.branch.branchName)&&input.clientMutationId===input.branch.branchName.slice(16) &&
+    isSha(input.expectedHeadOid)&&isExact(input.message,['headline'])&&typeof input.message.headline==='string'&&
+    input.message.headline.length>0&&input.message.headline.length<=100&&!/[@#<>\r\n]|:\/\//.test(input.message.headline) &&
+    isExact(input.fileChanges,['additions'])&&Array.isArray(additions)&&additions.length>0&&additions.length<=10,
+  'LIVE_GRAPHQL_SCOPE_INVALID');
+  const {permitted}=require('./grace-candidate-gate.cjs');
+  const seen=new Set();let total=0;
+  for(const a of additions){
+    requireLive(isExact(a,['path','contents'])&&permitted(a.path)&&!seen.has(a.path)&&
+      typeof a.contents==='string'&&a.contents.length<=4*Math.ceil(256*1024/3)&&/^[A-Za-z0-9+/=]*$/.test(a.contents),
+    'LIVE_GRAPHQL_FILE_INVALID');
+    const bytes=Buffer.from(a.contents,'base64');
+    requireLive(bytes.toString('base64')===a.contents&&bytes.length<=256*1024,'LIVE_GRAPHQL_BLOB_INVALID');
+    total+=bytes.length;seen.add(a.path);
+  }
+  requireLive(total<=512*1024,'LIVE_GRAPHQL_TOTAL_SIZE_INVALID');
+}
 function makeRequest(fetcher=fetch, monotonic=()=>performance.now()) {
   // Bound the whole process, not just each call. Keep an extra revocation window
   // inside the job's larger timeout. Runner cancellation/transport loss still
@@ -81,14 +109,15 @@ function makeRequest(fetcher=fetch, monotonic=()=>performance.now()) {
     const repoPath=url.pathname.startsWith(ROOT+'/');
     requireLive(url.origin==='https://api.github.com' &&
       (repoPath || url.pathname===MINT_PATH || url.pathname===REVOKE_PATH ||
-      url.pathname==='/installation/repositories'), 'LIVE_API_SCOPE_INVALID');
+      url.pathname==='/installation/repositories' || url.pathname===GRAPHQL), 'LIVE_API_SCOPE_INVALID');
     // Only these exact mutation endpoints. No direct main updates or user-supplied URL.
     const allowed=method==='GET' && (repoPath || url.pathname==='/installation/repositories')
-      || method==='POST' && ([MINT_PATH,ROOT+'/git/commits',ROOT+'/git/refs',ROOT+'/pulls'].includes(url.pathname)
+      || method==='POST' && ([MINT_PATH,GRAPHQL,ROOT+'/git/refs',ROOT+'/pulls'].includes(url.pathname)
         || new RegExp('^'+ROOT+'/issues/[1-9][0-9]*/comments$').test(url.pathname))
       || method==='PUT' && new RegExp('^'+ROOT+'/pulls/[1-9][0-9]*/merge$').test(url.pathname)
       || method==='DELETE' && url.pathname===REVOKE_PATH;
     requireLive(allowed && (method==='GET' || !url.search),'LIVE_API_METHOD_OR_ROUTE_INVALID');
+    if (method==='POST' && url.pathname===GRAPHQL) checkGraphqlRequest(body);
     if (method==='POST' && url.pathname===ROOT+'/git/refs')
       requireLive(typeof body?.ref==='string' && body.ref.startsWith('refs/heads/') &&
         isBranch(body.ref.slice(11)) && isSha(body.sha), 'LIVE_REF_SCOPE_INVALID');
@@ -142,31 +171,57 @@ async function tokenScope(request,token,metadata,now) {
   'LIVE_TOKEN_REPOSITORY_SCOPE_INVALID');
 }
 async function createPull({ctx,receipt,gates,request,token,get,now}) {
-  // The only new object is a commit whose tree was already checked; omit author and
-  // committer fields so GitHub records the authenticated App identity.
-  const created=await expected(request,token,'POST',ROOT+'/git/commits',
-    {message:receipt.title,tree:receipt.tree,parents:[receipt.base]},201);
-  requireLive(isSha(created?.sha),'LIVE_COMMIT_SHA_INVALID');
-  const sha=created.sha;
-  const git=await reader(request,token)(ROOT+'/git/commits/'+sha);
-  const display=await reader(request,token)(ROOT+'/commits/'+sha);
-  requireLive(git?.sha===sha && git.tree?.sha===receipt.tree &&
-    git.parents?.length===1 && git.parents[0].sha===receipt.base &&
-    display?.sha===sha && isBot(display.author) && isBot(display.committer),
-  'LIVE_COMMIT_IDENTITY_OR_TREE_INVALID');
-  // A failed late gate may leave an unreachable Git object. Never clean up or retry.
+  // GraphQL createCommitOnBranch binds authorship to the credential and enforces
+  // an expected branch head; it has no author/committer override. The candidate
+  // bytes are independently verified again before reserving a fresh nonce ref.
+  const additions=await gates.loadCandidateAdditions({get,base:receipt.base,tree:receipt.tree,manifest:receipt.manifest});
+  const bodyInput={branch:{repositoryNameWithOwner:REPO,branchName:receipt.branch},
+    expectedHeadOid:receipt.base,clientMutationId:receipt.nonce,
+    fileChanges:{additions},message:{headline:receipt.title}};
+  const graphqlBody={query:CREATE_COMMIT,variables:{input:bodyInput}};
+  checkGraphqlRequest(graphqlBody);
   equalReceipt(receipt,(await preflight(ctx)).receipt);
   const ref='refs/heads/'+receipt.branch;
-  const branch=await expected(request,token,'POST',ROOT+'/git/refs',{ref,sha},201);
-  requireLive(branch?.ref===ref && branch.object?.sha===sha,'LIVE_REF_READBACK_INVALID');
-  await gates.validateMainRules(get);
-  const previous=await get(ROOT+'/pulls?state=all&head='+encodeURIComponent('jlee-ax:'+receipt.branch)+'&per_page=100');
-  requireLive(Array.isArray(previous)&&previous.length===0,'LIVE_BRANCH_ALREADY_HAS_PR');
-  const context=await gates.verifyCandidateContext({env:ctx.env,event:ctx.event,get,now});
-  for (const field of ['base','tree','manifest','nonce','title','branch'])
-    requireLive(context[field]===receipt[field],'LIVE_CONTEXT_CHANGED');
-  const branchRead=await reader(request,token)(ROOT+'/git/ref/heads/'+receipt.branch);
-  requireLive(branchRead?.ref===ref && branchRead.object?.sha===sha,'LIVE_REF_CHANGED');
+  const branch=await expected(request,token,'POST',ROOT+'/git/refs',{ref,sha:receipt.base},201);
+  requireLive(branch?.ref===ref && branch.object?.sha===receipt.base,'LIVE_REF_READBACK_INVALID');
+  const confirmContext=async()=>{
+    await gates.validateMainRules(get);
+    const previous=await get(ROOT+'/pulls?state=all&head='+encodeURIComponent('jlee-ax:'+receipt.branch)+'&per_page=100');
+    requireLive(Array.isArray(previous)&&previous.length===0,'LIVE_BRANCH_ALREADY_HAS_PR');
+    const context=await gates.verifyCandidateContext({env:ctx.env,event:ctx.event,get,now});
+    for(const field of ['base','tree','manifest','nonce','title','branch'])
+      requireLive(context[field]===receipt[field],'LIVE_CONTEXT_CHANGED');
+  };
+  const confirmRef=async(expectedSha)=>{
+    const actual=await reader(request,token)(ROOT+'/git/ref/heads/'+receipt.branch);
+    requireLive(actual?.ref===ref&&actual.object?.sha===expectedSha,'LIVE_REF_CHANGED');
+  };
+  await confirmContext();await confirmRef(receipt.base);
+  const created=await expected(request,token,'POST',GRAPHQL,graphqlBody,200);
+  requireLive(!created?.errors?.length,'LIVE_GRAPHQL_COMMIT_NOT_CONFIRMED');
+  const result=created?.data?.createCommitOnBranch;
+  const sha=result?.commit?.oid;
+  requireLive(isSha(sha)&&sha!==receipt.base,'LIVE_COMMIT_SHA_INVALID');
+  // SHA is an authorized repository object, not a credential. Record it before
+  // subsequent validation so an uncertain result can be investigated read-only.
+  ctx.report('LIVE_CANDIDATE_COMMIT_SHA',sha);
+  requireLive(result.clientMutationId===receipt.nonce&&result.ref?.name===receipt.branch&&
+    result.ref.target?.oid===sha,'LIVE_GRAPHQL_REF_RESULT_INVALID');
+  requireLive(result.commit.signature?.isValid===true&&result.commit.signature.state==='VALID'&&
+    result.commit.signature.wasSignedByGitHub===true,'LIVE_GRAPHQL_SIGNATURE_INVALID');
+  const git=await reader(request,token)(ROOT+'/git/commits/'+sha);
+  requireLive(git?.sha===sha&&git.tree?.sha===receipt.tree,'LIVE_COMMIT_TREE_INVALID');
+  requireLive(git.parents?.length===1&&git.parents[0].sha===receipt.base,'LIVE_COMMIT_PARENT_INVALID');
+  const display=await reader(request,token)(ROOT+'/commits/'+sha);
+  requireLive(display?.sha===sha&&display.commit?.tree?.sha===receipt.tree,'LIVE_COMMIT_DISPLAY_TREE_INVALID');
+  ctx.report('LIVE_COMMIT_ATTRIBUTION',JSON.stringify({
+    authorId:Number.isSafeInteger(display.author?.id)?display.author.id:null,
+    committerId:Number.isSafeInteger(display.committer?.id)?display.committer.id:null,
+    verified:display.commit?.verification?.verified===true}));
+  require('./grace-merge-gate.cjs').checkCommitAttribution(display);
+  // Recheck exact current branch and owner before opening a draft. A failed
+  // mutation can leave a nonce branch, but no unverified PR is allowed.
+  await confirmContext();await confirmRef(sha);
   // PR creation takes mutable branch names, not atomic SHA guards. Narrow the
   // window with late reads; any wrong-tuple draft is an uncertain mutation,
   // never a successful receipt or a merge candidate.
@@ -214,8 +269,8 @@ async function mergePull({ctx,receipt,request,token,get}) {
   'LIVE_MERGE_READBACK_UNCERTAIN');
   return {result:'BOT_PR_MERGED',pr:receipt.pr,head:receipt.head,base:receipt.base,commit:merged.sha};
 }
-async function execute({env,event,get,request,keyProvider,now=Date.now,gates=nativeGates(),mintToken=mint}) {
-  const ctx={env,event,get,now,gates};
+async function execute({env,event,get,request,keyProvider,now=Date.now,gates=nativeGates(),mintToken=mint,report=()=>{}}) {
+  const ctx={env,event,get,now,gates,report};
   const initial=await preflight(ctx);
   // Fetch the key only AFTER every preflight check passes. No privilege on failed gates.
   const key=keyProvider();
@@ -255,7 +310,7 @@ async function main() {
     const get=reader(request,env.GH_TOKEN);
     const result=mode==='preflight'
       ? await preflight({env,event,get})
-      : await execute({env,event,get,request,keyProvider:keyFromEnvironment});
+      : await execute({env,event,get,request,keyProvider:keyFromEnvironment,report:(...parts)=>console.log(...parts)});
     // Never print manifest/title/comment body, error stack, token, or raw API response.
     if (mode==='preflight') console.log('LIVE_PREFLIGHT_PASS',result.mode);
     else console.log(JSON.stringify(result));
@@ -268,5 +323,5 @@ async function main() {
     process.exitCode=1;
   }
 }
-module.exports={preflight,execute,makeRequest,jwtForApp,reader,constants:{ROOT,REPO,REPO_ID,BOT_ID,BOT_LOGIN,APP_ID,INSTALLATION_ID,PERMISSIONS,MINT_PATH,REVOKE_PATH}};
+module.exports={preflight,execute,makeRequest,jwtForApp,reader,constants:{ROOT,REPO,REPO_ID,BOT_ID,BOT_LOGIN,APP_ID,INSTALLATION_ID,PERMISSIONS,MINT_PATH,REVOKE_PATH,GRAPHQL,CREATE_COMMIT}};
 if (require.main===module) main();

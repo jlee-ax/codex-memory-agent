@@ -78,7 +78,7 @@ function treeEntries(result, expected) {
   return files;
 }
 function permitted(path) {
-  return path !== 'docs/grace-maintainer-gate.md'
+  return typeof path === 'string' && !/[\r\n]/.test(path) && path !== 'docs/grace-maintainer-gate.md'
     && /^(?:(?:src\/codex_memory_agent|tests)\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.py|docs\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.md)$/.test(path);
 }
 function changesFor(oldFiles, newFiles) {
@@ -102,6 +102,7 @@ function blobOK(blob, entry) {
   const bytes = Buffer.from(content, 'base64');
   check(bytes.length === entry.size && bytes.toString('base64') === content
     && digest('sha1', Buffer.concat([Buffer.from('blob ' + bytes.length + '\0'), bytes])) === entry.sha, 'BLOB_CONTENT_MISMATCH');
+  return content;
 }
 async function verifyCandidateContext({ env, event, get, now = Date.now }) {
   const cmd = eventOK(env, event, now());
@@ -112,7 +113,7 @@ async function verifyCandidateContext({ env, event, get, now = Date.now }) {
   commentOK(await read('/issues/comments/' + event.comment.id), event.comment, now());
   return cmd;
 }
-async function validateCandidateTree({ get, base, tree, manifest }) {
+async function readCandidateTree({ get, base, tree, manifest }) {
   check(sha(base) && sha(tree) && typeof manifest === 'string' && manifest.length === 64
     && /^[a-f0-9]{64}$/.test(manifest), 'TREE_COMMAND_INVALID');
   const read = path => get(ROOT + path);
@@ -123,8 +124,18 @@ async function validateCandidateTree({ get, base, tree, manifest }) {
   const newFiles = treeEntries(await read('/git/trees/' + cmd.tree + '?recursive=1'), cmd.tree);
   const changes = changesFor(oldFiles, newFiles);
   check(digest('sha256', Buffer.from(JSON.stringify(changes), 'utf8')) === cmd.manifest, 'MANIFEST_MISMATCH');
-  for (const change of changes) blobOK(await read('/git/blobs/' + change[2]), newFiles.get(change[0]));
-  return changes;
+  const additions = [];
+  for (const [path, , newSha] of changes) {
+    const contents = blobOK(await read('/git/blobs/' + newSha), newFiles.get(path));
+    additions.push({ path, contents });
+  }
+  return { changes, additions };
+}
+async function validateCandidateTree(args) {
+  return (await readCandidateTree(args)).changes;
+}
+async function loadCandidateAdditions(args) {
+  return (await readCandidateTree(args)).additions;
 }
 async function validateCandidate({ env, event, get, now = Date.now }) {
   const context = { env, event, get, now };
@@ -142,4 +153,4 @@ async function validateCandidate({ env, event, get, now = Date.now }) {
   await verifyCandidateContext(context);
   return { ...cmd, changes };
 }
-module.exports = { validateCandidate, verifyCandidateContext, validateCandidateTree };
+module.exports = { validateCandidate, verifyCandidateContext, validateCandidateTree, loadCandidateAdditions, permitted };
