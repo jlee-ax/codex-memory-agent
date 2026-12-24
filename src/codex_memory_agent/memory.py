@@ -6,7 +6,8 @@ import hashlib
 import json
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
 from types import TracebackType
@@ -108,6 +109,22 @@ class TaxonomyMemory:
     def _state(self) -> Record:
         return self._rows("SELECT * FROM state")[0]
 
+    @contextmanager
+    def _consistent_read(self) -> Iterator[None]:
+        """Pin one SQLite view across SELECTs, without ending an outer transaction."""
+        # The caller holds the memory lock. WAL permits another connection to
+        # commit while this deferred read transaction retains its original view.
+        if self.db.in_transaction:
+            yield
+            return
+        self.db.execute("BEGIN")
+        try:
+            yield
+        finally:
+            # This scope is read-only and owns this transaction. Release it on
+            # success or exception, never commit/rollback a caller's write.
+            self.db.rollback()
+
     @synchronized
     def ingest(self, texts: Iterable[str]) -> Record:
         """Persist unique exact strings, or resume the same fingerprinted dataset."""
@@ -135,51 +152,54 @@ class TaxonomyMemory:
     @synchronized
     def snapshot(self) -> Record:
         """Read progress counters and the current taxonomy revision atomically."""
-        state = self._state()
-        counts = self._rows(
-            """SELECT count(*) AS total,
-            coalesce(sum(category_id IS NULL),0) AS pending,
-            coalesce(sum(stale),0) AS stale,
-            coalesce(sum(audit_revision != ?),0) AS needs_review FROM items""",
-            (state["revision"],),
-        )[0]
-        counts.update(state)
-        counts["active_categories"] = self.db.execute(
-            "SELECT count(*) FROM categories WHERE active=1"
-        ).fetchone()[0]
-        counts["complete"] = state["stage"] == "finalized"
-        counts.update(
-            phase={
-                "building": "discovery",
-                "final_review": "review",
-                "finalized": "complete",
-            }[state["stage"]],
-            assigned=counts["total"] - counts["pending"],
-            reviewed=counts["total"] - counts["needs_review"],
-            review_pending=counts["needs_review"],
-            k=self.db.execute(
-                "SELECT count(DISTINCT c.category_id) FROM items i "
-                "JOIN categories c ON c.category_id=i.category_id WHERE c.active=1"
-            ).fetchone()[0],
-        )
-        return counts
+        with self._consistent_read():
+            state = self._state()
+            counts = self._rows(
+                """SELECT count(*) AS total,
+                coalesce(sum(category_id IS NULL),0) AS pending,
+                coalesce(sum(stale),0) AS stale,
+                coalesce(sum(audit_revision != ?),0) AS needs_review FROM items""",
+                (state["revision"],),
+            )[0]
+            counts.update(state)
+            counts["active_categories"] = self.db.execute(
+                "SELECT count(*) FROM categories WHERE active=1"
+            ).fetchone()[0]
+            counts["complete"] = state["stage"] == "finalized"
+            counts.update(
+                phase={
+                    "building": "discovery",
+                    "final_review": "review",
+                    "finalized": "complete",
+                }[state["stage"]],
+                assigned=counts["total"] - counts["pending"],
+                reviewed=counts["total"] - counts["needs_review"],
+                review_pending=counts["needs_review"],
+                k=self.db.execute(
+                    "SELECT count(DISTINCT c.category_id) FROM items i "
+                    "JOIN categories c ON c.category_id=i.category_id WHERE c.active=1"
+                ).fetchone()[0],
+            )
+            return counts
 
     @synchronized
     def exports(self) -> Record:
         """Read categories, definition history, audit events, and raw assignments."""
-        return {
-            table: self._rows(f"SELECT * FROM {table}")
-            for table in ("categories", "category_versions", "changes")
-        } | {
-            "assignments": self._rows(
-                "SELECT i.*,c.name AS category_name,i.category_version AS version FROM items i LEFT JOIN categories c ON i.category_id=c.category_id"
-            )
-        }
+        with self._consistent_read():
+            return {
+                table: self._rows(f"SELECT * FROM {table}")
+                for table in ("categories", "category_versions", "changes")
+            } | {
+                "assignments": self._rows(
+                    "SELECT i.*,c.name AS category_name,i.category_version AS version FROM items i LEFT JOIN categories c ON i.category_id=c.category_id"
+                )
+            }
 
     @synchronized
     def exports_with_snapshot(self) -> tuple[Record, Record]:
-        """Read exports and completion state under the same memory lock."""
-        return self.exports(), self.snapshot()
+        """Read exports and completion state from the same database view."""
+        with self._consistent_read():
+            return self.exports(), self.snapshot()
 
     @staticmethod
     def tools() -> list[Record]:
@@ -310,8 +330,9 @@ class TaxonomyMemory:
 
     def _select(self, query: str, params: tuple[JSON, ...], args: Record) -> Record:
         limit, offset = self._page(args)
-        total = self.db.execute(f"SELECT count(*) FROM ({query})", params).fetchone()[0]
-        rows = self._rows(query + " LIMIT ? OFFSET ?", params + (limit, offset))
+        with self._consistent_read():
+            total = self.db.execute(f"SELECT count(*) FROM ({query})", params).fetchone()[0]
+            rows = self._rows(query + " LIMIT ? OFFSET ?", params + (limit, offset))
         page = {
             "total": total,
             "offset": offset,
