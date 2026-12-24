@@ -21,14 +21,34 @@ function scenario(mode, overrides={}) {
   const tree=mode==='create'?'c'.repeat(40):f.commit.tree.sha;
   const head=mode==='create'?SHA:f.pr.head.sha;
   const branch=mode==='create'?'grace/candidate-'+'d'.repeat(32):f.pr.head.ref;
-  const calls=[];
-  let keyReads=0,mints=0,prBody,creationComment,refSha=base;
-  const get=path=>mode==='create'&&(path.includes('/rulesets/')||path.includes('/rules/branches/'))
-    ?rules.get(path):f.get(path);
+  const calls=[],reads=[],reports=[],sleeps=[];
+  let keyReads=0,mints=0,prBody,creationComment,refSha=base,submitted=false;
+  const readbackPR=()=>({...structuredClone(f.pr),number:f.pr.number,state:'closed',draft:false,
+    merged:true,merge_commit_sha:MERGED,merged_by:BOT});
+  const readbackCommit=()=>({sha:MERGED,tree:{sha:tree},parents:[{sha:base}]});
+  const readbackDisplay=()=>({sha:MERGED,parents:[{sha:base}],author:BOT,committer:WEB_SIGNER,
+    commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'}}});
+  const get=async path=>{
+    if(mode==='merge'&&submitted){
+      assert.equal(calls.at(-1)?.method,'DELETE','App token must be revoked before reconciliation');
+      reads.push(path);
+      if(overrides.readback){
+        const result=overrides.readback({path,reads,f,base,tree,head,readbackPR,readbackCommit,readbackDisplay});
+        if(result!==undefined)return result;
+      }
+      if(path===C.ROOT+'/pulls/'+f.pr.number)return readbackPR();
+      if(path===C.ROOT+'/git/commits/'+MERGED)return readbackCommit();
+      if(path===C.ROOT+'/commits/'+MERGED)return readbackDisplay();
+      if(path===C.ROOT+'/branches/main')return {commit:{sha:MERGED},protected:true};
+    }
+    return mode==='create'&&(path.includes('/rulesets/')||path.includes('/rules/branches/'))
+      ?rules.get(path):f.get(path);
+  };
   const metadata={token:TOKEN,permissions:{...C.PERMISSIONS,metadata:'read'},expires_at:new Date(now()+3600000).toISOString()};
   const mock=async(token,method,path,body)=>{
     assert.equal(token,TOKEN);
     calls.push({method,path,body});
+    if(mode==='merge'&&method==='PUT')submitted=true;
     if (overrides.request) {
       const result=overrides.request({token,method,path,body,f,calls,base,tree,head,branch});
       if(result!==undefined)return result;
@@ -78,16 +98,14 @@ function scenario(mode, overrides={}) {
         assert.deepEqual(body,{sha:head,merge_method:'squash'});
         return ok(200,{merged:true,sha:MERGED});
       }
-      if(method==='GET'&&path===C.ROOT+'/pulls/'+f.pr.number)return ok(200,{merged:true,merge_commit_sha:MERGED,merged_by:BOT});
-      if(method==='GET'&&path===C.ROOT+'/git/commits/'+MERGED)
-        return ok(200,{sha:MERGED,tree:{sha:tree},parents:[{sha:base}]});
     }
     throw new Error('UNEXPECTED_MOCK_CALL');
   };
   const invoke=()=>execute({env:f.env,event:f.event,get,request:mock,now,
+    report:(...x)=>reports.push(x),sleep:async ms=>{sleeps.push(ms);},
     keyProvider:()=>{keyReads++;return Buffer.from('synthetic fixture, not a private key');},
     mintToken:async()=>{mints++;if(overrides.onMint)overrides.onMint(f,metadata);return metadata;}});
-  return {f,rules,calls,invoke,counts:()=>({keyReads,mints}),metadata};
+  return {f,rules,calls,reads,reports,sleeps,invoke,counts:()=>({keyReads,mints}),metadata};
 }
 const mutations=s=>s.calls.filter(c=>['POST','PUT'].includes(c.method));
 const revoked=s=>s.calls.filter(c=>c.method==='DELETE'&&c.path===C.REVOKE_PATH).length;
@@ -168,16 +186,90 @@ test('merge conflict is one-shot, revoked, no retry',async()=>{
   await assert.rejects(s.invoke(),{message:'LIVE_API_PUT_HTTP_409'});
   assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
 });
-test('merge readback with wrong actor is uncertain, not claimed success',async()=>{
-  const s=scenario('merge',{request:({method,path})=>method==='GET'&&path.endsWith('/pulls/7')?
-    {status:200,data:{merged:true,merge_commit_sha:MERGED,merged_by:{id:12,login:'wrong'}}}:undefined});
-  await assert.rejects(s.invoke(),{message:'LIVE_MERGE_READBACK_UNCERTAIN'});
+test('merge readback tolerates stale PR and main, no new App-token calls or repeated PUT',async()=>{
+  let prReads=0,mainReads=0;
+  const s=scenario('merge',{readback:({path,base,f})=>{
+    if(path.endsWith('/pulls/7')&&++prReads===1)return {...f.pr,merged:false};
+    if(path.endsWith('/branches/main')&&++mainReads===1)return {commit:{sha:base},protected:true};
+  }});
+  const r=await s.invoke();
+  assert.equal(r.result,'BOT_PR_MERGED');assert.equal(r.response,'accepted');
+  assert.deepEqual(s.sleeps,[1000,2000]);assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  assert.deepEqual(s.reports[0],['LIVE_MERGE_ACCEPTED_SHA',MERGED]);
+  assert.deepEqual(s.reports[1],['LIVE_APP_TOKEN_REVOKED']);
+});
+test('merge transport response lost after commit: read-only exact proof reconciles without PUT replay',async()=>{
+  const s=scenario('merge',{request:({method})=>{if(method==='PUT')throw new Error('simulated transport loss');}});
+  const r=await s.invoke();assert.equal(r.result,'BOT_PR_MERGED');assert.equal(r.response,'reconciled');
+  assert.equal(r.commit,MERGED);assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  assert.deepEqual(s.reports[0],['LIVE_MERGE_RESPONSE_UNCERTAIN']);
+});
+test('merge response HTTP 502 reconciles only by independent read-only proof',async()=>{
+  const s=scenario('merge',{request:({method})=>method==='PUT'?{status:502,data:null}:undefined});
+  assert.equal((await s.invoke()).response,'reconciled');assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+test('transient read errors and missing merge actor recover through bounded GET only',async()=>{
+  let prReads=0,commitReads=0;
+  const s=scenario('merge',{readback:({path,readbackPR})=>{
+    if(path.endsWith('/pulls/7')&&++prReads===1)return {...readbackPR(),merged_by:null};
+    if(path.endsWith('/git/commits/'+MERGED)&&++commitReads===1)throw new Error('simulated replica lag');
+  }});
+  assert.equal((await s.invoke()).result,'BOT_PR_MERGED');assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  assert.deepEqual(s.sleeps,[1000,2000]);
+});
+for(const [accepted,code] of [[true,'LIVE_MERGE_ACCEPTED_UNCONFIRMED'],[false,'LIVE_MERGE_OUTCOME_UNCONFIRMED']]){
+  test('bounded stale PR readback: '+code+'; no false success or replay',async()=>{
+    const s=scenario('merge',{request:({method})=>{if(method==='PUT'&&!accepted)throw new Error('simulated timeout');},
+      readback:({path,f})=>path.endsWith('/pulls/7')?{...f.pr,merged:false}:undefined});
+    await assert.rejects(s.invoke(),{message:code});assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+    assert.deepEqual(s.sleeps,[1000,2000,4000,6000]);assert.equal(s.reads.length,5);
+    assert.ok(s.reports.every(x=>x[0]!=='LIVE_MERGE_COMMITTED_SHA'));
+  });
+}
+for(const [name,readback,code] of [
+  ['wrong actor',({path,readbackPR})=>path.endsWith('/pulls/7')?{...readbackPR(),merged_by:{id:12,login:'wrong'}}:undefined,'LIVE_MERGE_ACTOR_CONFLICT'],
+  ['wrong PR head',({path,readbackPR})=>path.endsWith('/pulls/7')?{...readbackPR(),head:{...readbackPR().head,sha:SHA}}:undefined,'LIVE_MERGE_PR_TUPLE_CONFLICT'],
+  ['wrong PR base',({path,readbackPR})=>path.endsWith('/pulls/7')?{...readbackPR(),base:{...readbackPR().base,sha:SHA}}:undefined,'LIVE_MERGE_PR_TUPLE_CONFLICT'],
+  ['wrong PR repo',({path,readbackPR})=>path.endsWith('/pulls/7')?{...readbackPR(),head:{...readbackPR().head,repo:{id:12}}}:undefined,'LIVE_MERGE_PR_TUPLE_CONFLICT'],
+  ['wrong merge SHA',({path,readbackPR})=>path.endsWith('/pulls/7')?{...readbackPR(),merge_commit_sha:SHA}:undefined,'LIVE_MERGE_SHA_CONFLICT'],
+  ['wrong commit tree',({path,readbackCommit})=>path.endsWith('/git/commits/'+MERGED)?{...readbackCommit(),tree:{sha:'f'.repeat(40)}}:undefined,'LIVE_MERGE_COMMIT_CONFLICT'],
+  ['wrong commit parent',({path,readbackCommit})=>path.endsWith('/git/commits/'+MERGED)?{...readbackCommit(),parents:[{sha:SHA}]}:undefined,'LIVE_MERGE_COMMIT_CONFLICT'],
+  ['wrong display parent',({path,readbackDisplay})=>path.endsWith('/commits/'+MERGED)&&!path.includes('/git/')?{...readbackDisplay(),parents:[{sha:SHA}]}:undefined,'LIVE_MERGE_DISPLAY_CONFLICT'],
+  ['wrong commit author',({path,readbackDisplay})=>path.endsWith('/commits/'+MERGED)&&!path.includes('/git/')?{...readbackDisplay(),author:{id:12,login:'wrong'}}:undefined,'LIVE_MERGE_ATTRIBUTION_CONFLICT'],
+  ['wrong signing evidence',({path,readbackDisplay})=>path.endsWith('/commits/'+MERGED)&&!path.includes('/git/')?{...readbackDisplay(),commit:{...readbackDisplay().commit,verification:{verified:false,reason:'unsigned'}}}:undefined,'LIVE_MERGE_ATTRIBUTION_CONFLICT'],
+  ['main moved again',({path})=>path.endsWith('/branches/main')?{commit:{sha:SHA},protected:true}:undefined,'LIVE_MERGE_COMMITTED_MAIN_CHANGED'],
+  ['main unprotected',({path})=>path.endsWith('/branches/main')?{commit:{sha:MERGED},protected:false}:undefined,'LIVE_MERGE_COMMITTED_MAIN_UNPROTECTED'],
+  ['rules changed',({path,f})=>path.includes('/rulesets/')?{...f.ruleset,bypass_actors:[{actor_id:C.APP_ID}]}:undefined,'LIVE_MERGE_COMMITTED_RULES_UNCONFIRMED'],
+]){
+  test('merge readback fails closed: '+name,async()=>{
+    const s=scenario('merge',{readback});await assert.rejects(s.invoke(),{message:code});
+    assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);assert.equal(s.sleeps.length,0);
+  });
+}
+test('verified commit with persistently stale main is distinct from unknown commit',async()=>{
+  const s=scenario('merge',{readback:({path,base})=>path.endsWith('/branches/main')?
+    {commit:{sha:base},protected:true}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_MERGE_COMMITTED_MAIN_UNCONFIRMED'});
   assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  assert.equal(s.reports.filter(x=>x[0]==='LIVE_MERGE_COMMITTED_SHA').length,1);
+});
+test('duplicate delivery after successful reconciliation cannot mint or submit again',async()=>{
+  const s=scenario('merge');await s.invoke();await assert.rejects(s.invoke());
+  assert.deepEqual(s.counts(),{keyReads:1,mints:1});assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+test('uncertain response cannot switch to a different observed result SHA after read lag',async()=>{
+  let reads=0;
+  const s=scenario('merge',{request:({method})=>method==='PUT'?{status:502,data:null}:undefined,
+    readback:({path,readbackPR})=>{
+      if(path.endsWith('/pulls/7')&&++reads>1)return {...readbackPR(),merge_commit_sha:SHA};
+      if(path.endsWith('/git/commits/'+MERGED))throw new Error('simulated read lag');
+    }});
+  await assert.rejects(s.invoke(),{message:'LIVE_MERGE_SHA_CONFLICT'});assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
 });
 test('revocation error is reported without retry or false completion',async()=>{
   const s=scenario('merge',{request:({method})=>method==='DELETE'?{status:503,data:null}:undefined});
   await assert.rejects(s.invoke(),{message:'LIVE_TOKEN_REVOCATION_UNCONFIRMED'});
-  assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);assert.equal(s.reads.length,0);
 });
 
 test('PR creation compare race is detected after mutation with no provenance receipt or retry',async()=>{

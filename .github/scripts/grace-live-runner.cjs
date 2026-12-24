@@ -251,31 +251,106 @@ async function createPull({ctx,receipt,gates,request,token,get,now}) {
   catch { throw new LiveError('LIVE_CREATION_RECEIPT_INVALID'); }
   return {result:'BOT_PR_CREATED',pr:p.number,head:sha,base:receipt.base,tree:receipt.tree,receiptId:posted.id};
 }
-async function mergePull({ctx,receipt,request,token,get}) {
+// The PUT is one-shot even if its response is lost. Return only a bounded,
+// non-secret evidence tuple; reconciliation happens after App-token revocation
+// with the existing read-only workflow token, never a second mutation.
+async function submitMerge({ctx,receipt,request,token,get}) {
   const before=await get(ROOT+'/git/commits/'+receipt.head);
   requireLive(before?.sha===receipt.head && isSha(before.tree?.sha) &&
     before.parents?.length===1 && before.parents[0].sha===receipt.base,'LIVE_MERGE_TREE_INVALID');
   equalReceipt(receipt,(await preflight(ctx)).receipt);
   // Native strict current-base rules and single parent protect against a concurrent
   // main advance; the API atomically verifies head. Never update the ref directly.
-  const merged=await expected(request,token,'PUT',ROOT+'/pulls/'+receipt.pr+'/merge',
-    {sha:receipt.head,merge_method:'squash'},200);
-  requireLive(merged?.merged===true && isSha(merged.sha),'LIVE_MERGE_RESPONSE_UNCERTAIN');
-  const actual=await reader(request,token)(ROOT+'/pulls/'+receipt.pr);
-  const commit=await reader(request,token)(ROOT+'/git/commits/'+merged.sha);
-  requireLive(actual?.merged===true && actual.merge_commit_sha===merged.sha && isBot(actual.merged_by) &&
-    commit?.sha===merged.sha && commit.tree?.sha===before.tree.sha &&
-    commit.parents?.length===1 && commit.parents[0].sha===receipt.base,
-  'LIVE_MERGE_READBACK_UNCERTAIN');
-  return {result:'BOT_PR_MERGED',pr:receipt.pr,head:receipt.head,base:receipt.base,commit:merged.sha};
+  let response;
+  try {
+    response=await request(token,'PUT',ROOT+'/pulls/'+receipt.pr+'/merge',
+      {sha:receipt.head,merge_method:'squash'});
+  } catch (err) {
+    // Local route/authorization/deadline validation failed before transport.
+    if (err instanceof LiveError) throw err;
+    // Transport loss may occur after the merge was committed. Never retry PUT.
+  }
+  const status=response?.status;
+  if (Number.isInteger(status) && status>=400 && status<500 && status!==408)
+    throw new LiveError('LIVE_API_PUT_HTTP_'+status);
+  const accepted=status===200 && response.data?.merged===true && isSha(response.data.sha)
+    ?response.data.sha:null;
+  if (accepted) ctx.report('LIVE_MERGE_ACCEPTED_SHA',accepted);
+  else ctx.report('LIVE_MERGE_RESPONSE_UNCERTAIN');
+  return {tree:before.tree.sha,accepted};
 }
-async function execute({env,event,get,request,keyProvider,now=Date.now,gates=nativeGates(),mintToken=mint,report=()=>{}}) {
+const READBACK_DELAYS=Object.freeze([0,1000,2000,4000,6000]);
+const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+async function reconcileMerge({ctx,receipt,submission,get,sleep,gates}) {
+  const {accepted,tree}=submission;
+  // The global API deadline also bounds each GET. A merge response or a
+  // commit object alone is NOT evidence of a fully verified merge.
+  let pending='PR_PENDING';
+  let observedSha=null;
+  let committedSha=null;
+  for (const ms of READBACK_DELAYS) {
+    if (ms) await sleep(ms);
+    try {
+      const pr=await get(ROOT+'/pulls/'+receipt.pr);
+      if (pr?.merged!==true) { pending='PR_PENDING'; continue; }
+      // Once GitHub says merged, an explicit conflicting identity/tuple is
+      // not an eventual-consistency success; never follow a different SHA.
+      requireLive(pr.number===receipt.pr && pr.state==='closed' && pr.draft===false &&
+        pr.head?.sha===receipt.head && pr.head?.repo?.id===REPO_ID &&
+        pr.base?.ref==='main' && pr.base?.repo?.id===REPO_ID && pr.base.sha===receipt.base,
+      'LIVE_MERGE_PR_TUPLE_CONFLICT');
+      if (!pr.merged_by || !isSha(pr.merge_commit_sha)) { pending='PR_METADATA_PENDING'; continue; }
+      requireLive(isBot(pr.merged_by),'LIVE_MERGE_ACTOR_CONFLICT');
+      const sha=pr.merge_commit_sha;
+      requireLive((accepted===null || accepted===sha) && (observedSha===null || observedSha===sha),
+        'LIVE_MERGE_SHA_CONFLICT');
+      observedSha=sha;
+      const commit=await get(ROOT+'/git/commits/'+sha);
+      requireLive(commit?.sha===sha && commit.tree?.sha===tree &&
+        commit.parents?.length===1 && commit.parents[0].sha===receipt.base,
+        'LIVE_MERGE_COMMIT_CONFLICT');
+      const display=await get(ROOT+'/commits/'+sha);
+      requireLive(display?.sha===sha && display.commit?.tree?.sha===tree &&
+        display.parents?.length===1 && display.parents[0].sha===receipt.base,
+        'LIVE_MERGE_DISPLAY_CONFLICT');
+      if (!display.author || !display.committer || !display.commit?.verification) {
+        pending='ATTRIBUTION_PENDING'; continue;
+      }
+      try { require('./grace-merge-gate.cjs').checkCommitAttribution(display); }
+      catch { throw new LiveError('LIVE_MERGE_ATTRIBUTION_CONFLICT'); }
+      // Record exact verified historical merge even if a later observation
+      // of current main or rules fails. This is not a completion receipt.
+      if (!committedSha) ctx.report('LIVE_MERGE_COMMITTED_SHA',sha);
+      committedSha=sha;
+      const main=await get(ROOT+'/branches/main');
+      if (main?.commit?.sha===receipt.base) { pending='MAIN_PENDING'; continue; }
+      requireLive(main?.commit?.sha===sha,'LIVE_MERGE_COMMITTED_MAIN_CHANGED');
+      requireLive(main.protected===true,'LIVE_MERGE_COMMITTED_MAIN_UNPROTECTED');
+      try { await gates.validateMainRules(get); }
+      catch { throw new LiveError('LIVE_MERGE_COMMITTED_RULES_UNCONFIRMED'); }
+      return {result:'BOT_PR_MERGED',pr:receipt.pr,head:receipt.head,base:receipt.base,commit:sha,
+        response:accepted===null?'reconciled':'accepted'};
+    } catch (err) {
+      // Fixed invariant errors are definitive conflicts, not transient GET
+      // failures. Ordinary read/transport failures may be retried only here.
+      if (err instanceof LiveError && !/^LIVE_API_GET_HTTP_/.test(err.message) &&
+        err.message!=='LIVE_API_TIME_BUDGET_EXCEEDED') throw err;
+      pending='READ_UNAVAILABLE';
+      if (err?.message==='LIVE_API_TIME_BUDGET_EXCEEDED') break;
+    }
+  }
+  ctx.report('LIVE_MERGE_READBACK_PENDING',pending);
+  throw new LiveError(committedSha?'LIVE_MERGE_COMMITTED_MAIN_UNCONFIRMED':
+    accepted?'LIVE_MERGE_ACCEPTED_UNCONFIRMED':'LIVE_MERGE_OUTCOME_UNCONFIRMED');
+}
+async function execute({env,event,get,request,keyProvider,now=Date.now,gates=nativeGates(),mintToken=mint,report=()=>{},sleep=delay}) {
   const ctx={env,event,get,now,gates,report};
   const initial=await preflight(ctx);
   // Fetch the key only AFTER every preflight check passes. No privilege on failed gates.
   const key=keyProvider();
   let token;
   let result;
+  let submission;
   try {
     let metadata;
     try { metadata=await mintToken({request,key,now}); }
@@ -284,14 +359,18 @@ async function execute({env,event,get,request,keyProvider,now=Date.now,gates=nat
     await tokenScope(request,token,metadata,now);
     equalReceipt(initial.receipt,(await preflight(ctx)).receipt);
     const args={ctx,receipt:initial.receipt,gates,request,token,get,now};
-    result=initial.mode==='create'?await createPull(args):await mergePull(args);
+    if (initial.mode==='create') result=await createPull(args);
+    else submission=await submitMerge(args);
   } finally {
     if (token) {
-      // Revoke on every exit, including malformed scope and partially completed writes.
+      // Revoke before reconciliation and on every exit, including scope/partial-write failures.
       try { await expected(request,token,'DELETE',REVOKE_PATH,undefined,204); }
       catch { throw new LiveError('LIVE_TOKEN_REVOCATION_UNCONFIRMED'); }
+      token=undefined;
+      report('LIVE_APP_TOKEN_REVOKED');
     }
   }
+  if (submission) return reconcileMerge({ctx,receipt:initial.receipt,submission,get,sleep,gates});
   return result;
 }
 function keyFromEnvironment() {
