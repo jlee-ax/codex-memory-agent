@@ -9,6 +9,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from contextlib import ExitStack
 from types import TracebackType
 from typing import Self
 
@@ -176,7 +177,16 @@ class CodexConnection:
             if isinstance(result, CodexError):
                 raise result
             if "error" in result:
-                raise CodexRPCError(method, _mapping(result["error"]).get("code"))
+                error = _mapping(result["error"])
+                code = error.get("code")
+                if (
+                    "result" in result
+                    or not isinstance(code, int)
+                    or isinstance(code, bool)
+                    or not isinstance(error.get("message"), str)
+                ):
+                    raise CodexError("Invalid JSON-RPC error response")
+                raise CodexRPCError(method, code)
             return _mapping(result.get("result"))
         finally:
             with self._state_lock:
@@ -192,13 +202,18 @@ class CodexConnection:
         cancel_event: threading.Event | None = None,
         on_event: Callable[[Message], None] | None = None,
     ) -> str:
-        """Run one fresh thread; handlers must be bounded local operations."""
+        """Run one fresh thread; handlers must be bounded local operations.
+
+        Retire this connection if a start response cannot identify server state.
+        An explicit thread/start RPC rejection does not require retirement.
+        """
         if not self._turn_lock.acquire(blocking=False):
             raise CodexError("A turn is already running on this connection")
         thread_id = turn_id = None
         completed = False
-        deadline = time.monotonic() + timeout
+        thread_start_uncertain = False
         try:
+            deadline = time.monotonic() + timeout
             if cancel_event is not None and cancel_event.is_set():
                 raise TurnCancelled("Turn cancelled")
             params: Message = {
@@ -209,9 +224,14 @@ class CodexConnection:
             }
             if model is not None:
                 params["model"] = model
-            thread_id = _identifier(
-                _mapping(self.request("thread/start", params, min(30, timeout))["thread"])["id"]
-            )
+            thread_start_uncertain = True
+            try:
+                started_thread = self.request("thread/start", params, min(30, timeout))
+            except CodexRPCError:
+                thread_start_uncertain = False
+                raise
+            thread_id = _identifier(_mapping(started_thread.get("thread")).get("id"))
+            thread_start_uncertain = False
             started = self.request(
                 "turn/start",
                 {
@@ -220,7 +240,7 @@ class CodexConnection:
                 },
                 max(0, min(30, deadline - time.monotonic())),
             )
-            turn_id = _identifier(_mapping(started["turn"])["id"])
+            turn_id = _identifier(_mapping(started.get("turn")).get("id"))
             answers: dict[str, str] = {}
             final_answer: str | None = None
             while True:
@@ -302,23 +322,26 @@ class CodexConnection:
                             else next(reversed(answers.values()), "")
                         )
         finally:
-            if thread_id is not None:
-                cleanup: list[tuple[str, Message]] = [
-                    ("thread/unsubscribe", {"threadId": thread_id})
-                ]
-                if turn_id is not None and not completed:
-                    cleanup.insert(
-                        0, ("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
-                    )
-                for method, params in cleanup:
-                    try:
-                        self.request(method, params, 5)
-                    except (CodexError, TimeoutError) as exc:
-                        self.cleanup_errors.append(str(exc))
-                        del self.cleanup_errors[:-50]
-                if turn_id is None and not completed:
-                    self.close()  # A lost turn/start response leaves the turn id unknowable.
-            self._turn_lock.release()
+            with ExitStack() as teardown:
+                teardown.callback(self._turn_lock.release)
+                # A lost or malformed start response leaves a thread or turn ID
+                # unknowable. Reuse would leave unmanageable server state.
+                if thread_start_uncertain or (thread_id is not None and turn_id is None):
+                    teardown.callback(self.close)
+                if thread_id is not None:
+                    cleanup: list[tuple[str, Message]] = [
+                        ("thread/unsubscribe", {"threadId": thread_id})
+                    ]
+                    if turn_id is not None and not completed:
+                        cleanup.insert(
+                            0, ("turn/interrupt", {"threadId": thread_id, "turnId": turn_id})
+                        )
+                    for method, params in cleanup:
+                        try:
+                            self.request(method, params, 5)
+                        except (CodexError, TimeoutError) as exc:
+                            self.cleanup_errors.append(str(exc))
+                            del self.cleanup_errors[:-50]
 
     def close(self) -> None:
         """Terminate and reap only this connection's subprocess."""

@@ -28,7 +28,7 @@ sequenceDiagram
     P->>C: thread/unsubscribe
 ```
 
-Cancellation interrupts this connection's active turn. EOF and protocol errors wake pending requests. Cleanup terminates only the owned subprocess. The transport returns the final agent message; classification results are read from SQLite rather than reconstructed from that message.
+Cancellation interrupts this connection's active turn. EOF and protocol errors wake pending requests. Cleanup terminates only the owned subprocess. If a thread or turn start response is lost or malformed and the created ID cannot be recovered, the connection is retired rather than reused with unknown server state. Use a new connection to resume from persisted SQLite memory. An explicit thread-start rejection does not retire a healthy connection. The transport returns the final agent message; classification results are read from SQLite rather than reconstructed from that message.
 
 ## 2. External-memory classification state machine
 
