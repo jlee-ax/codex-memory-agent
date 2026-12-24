@@ -289,3 +289,278 @@ for (const [name, overrides] of [
     assert.equal(result.stdout, '');
   });
 }
+
+// Live merge preflight uses the original validator contract plus strict
+// bot attribution, path allowlist, authentic CI and pinned branch rules.
+const { validateMerge, validateMainRules, constants: M } = require('./grace-merge-gate.cjs');
+const MERGE_BODY = BODY.replace('validate', 'merge');
+const { createHash } = require('node:crypto');
+const BASE_TREE = 'd'.repeat(40), CANDIDATE_TREE = 'e'.repeat(40);
+const blobHash = bytes => createHash('sha1').update(Buffer.concat([
+  Buffer.from('blob ' + bytes.length + '\0'), bytes,
+])).digest('hex');
+const manifestHash = changes => createHash('sha256').update(JSON.stringify(changes)).digest('hex');
+function blobFixture(path, content) {
+  const bytes = Buffer.from(content);
+  const sha = blobHash(bytes);
+  return {
+    entry: { path, mode: '100644', type: 'blob', sha, size: bytes.length },
+    response: { sha, size: bytes.length, encoding: 'base64', content: bytes.toString('base64') },
+  };
+}
+function candidateBody(tree, manifest, base = B) {
+  return 'Automated maintenance candidate. Reviewed before creation; no auto-merge.\n\nCandidate tree: '
+    + tree + '\nManifest SHA-256: ' + manifest + '\nBase: ' + base
+    + '\nExact owner approval is required before merging.';
+}
+function liveFixture() {
+  const f = fixture();
+  f.event.comment.body = MERGE_BODY;
+  f.comment.body = MERGE_BODY;
+  f.pr.user = { ...M.BOT, type: 'Bot' };
+  f.pr.mergeable = true;
+  f.pr.mergeable_state = 'clean';
+  f.pr.head.ref = 'grace/candidate-' + 'f'.repeat(32);
+  f.files[0].filename = 'src/codex_memory_agent/actual.py';
+  const primary = f.runs.workflow_runs[0];
+  primary.pull_requests[0].head.ref = f.pr.head.ref;
+  primary.check_suite_id = 500;
+  const validator = structuredClone(primary);
+  Object.assign(validator, { id: 101, workflow_id: C.VALIDATOR_ID, path: C.VALIDATOR_PATH,
+    check_suite_id: 501 });
+  f.runs.workflow_runs.push(validator);
+  f.runs.total_count = 2;
+  f.jobs.jobs.forEach((j, i) => { j.id = 201 + i; });
+  f.validatorJobs = { total_count: 1, jobs: [{ name: 'test-validator', id: 204, head_sha: H,
+    run_id: 101, run_attempt: 1, status: 'completed', conclusion: 'success',
+    steps: C.VALIDATOR_STEPS.map(name => ({ name, status: 'completed', conclusion: 'success' })) }] };
+  f.validatorBlob = { type: 'file', sha: C.VALIDATOR_BLOB };
+  const oldSource = blobFixture(f.files[0].filename, 'x = 1\n');
+  const newSource = blobFixture(f.files[0].filename, 'x = 2\n');
+  const newTest = blobFixture(f.files[1].filename, 'assert 2 == 2\n');
+  const folders = ['src','src/codex_memory_agent'].map(path => ({
+    path, type: 'tree', mode: '040000', sha: '1'.repeat(40),
+  }));
+  f.baseCommit = { sha: B, tree: { sha: BASE_TREE } };
+  f.commit.tree = { sha: CANDIDATE_TREE };
+  f.oldTree = { sha: BASE_TREE, truncated: false, tree: [...folders, oldSource.entry] };
+  f.newTree = { sha: CANDIDATE_TREE, truncated: false,
+    tree: [...folders, { path: 'tests', type: 'tree', mode: '040000', sha: '2'.repeat(40) },
+      newSource.entry, newTest.entry] };
+  f.blobs = { [newSource.entry.sha]: newSource.response, [newTest.entry.sha]: newTest.response };
+  f.changes = [[newSource.entry.path, oldSource.entry.sha, newSource.entry.sha, '100644'],
+    [newTest.entry.path, null, newTest.entry.sha, '100644']];
+  f.manifest = manifestHash(f.changes);
+  f.pr.body = candidateBody(CANDIDATE_TREE, f.manifest);
+  f.creationReceipt = {
+    id: 55, user: { ...M.BOT, type: 'Bot' },
+    issue_url: 'https://api.github.com' + C.ROOT + '/issues/7',
+    body: 'Grace maintainer creation receipt: head=' + H + ' base=' + B + ' tree=' + CANDIDATE_TREE
+      + ' manifest=' + f.manifest + ' nonce=' + 'f'.repeat(32),
+    created_at: '2026-12-23T23:58:00Z', updated_at: '2026-12-23T23:58:00Z',
+    performed_via_github_app: { id: 6373254 },
+  };
+  f.creationComments = [f.creationReceipt, f.comment];
+  f.pr.comments = f.creationComments.length;
+  f.commitAuthor = { sha: H, author: { ...M.BOT, type: 'Bot' }, committer: { ...M.BOT, type: 'Bot' },
+    commit: { tree: { sha: CANDIDATE_TREE } } };
+  const rules = [{ type: 'deletion' }, { type: 'non_fast_forward' },
+    { type: 'pull_request', parameters: structuredClone(M.PULL_PARAMETERS) },
+    { type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true,
+      do_not_enforce_on_create: false, required_status_checks: M.REQUIRED.map(context =>
+        ({ context, integration_id: M.ACTIONS_ID })) } }];
+  f.ruleset = { id: M.RULESET_ID, source: 'jlee-ax/codex-memory-agent',
+    source_type: 'Repository', target: 'branch', enforcement: 'active',
+    updated_at: '2026-12-24T14:21:56.172+09:00',
+    conditions: { ref_name: { include: ['refs/heads/main'], exclude: [] } },
+    bypass_actors: [], current_user_can_bypass: 'never', rules };
+  f.effective = structuredClone(rules).map(r => ({ ...r, ruleset_id: M.RULESET_ID,
+    ruleset_source_type: 'Repository', ruleset_source: 'jlee-ax/codex-memory-agent' }));
+  f.checkRuns = { total_count: 4, check_runs: [...f.jobs.jobs, ...f.validatorJobs.jobs].map(j => ({
+    id: j.id, name: j.name, head_sha: H, app: { id: M.ACTIONS_ID },
+    status: 'completed', conclusion: 'success', check_suite: { id: j.run_id === 100 ? 500 : 501 },
+    details_url: 'https://github.com/jlee-ax/codex-memory-agent/actions/runs/' + j.run_id + '/job/' + j.id,
+  })) };
+  const oldGet = f.get;
+  f.get = async path => {
+    const suffix = path.slice(C.ROOT.length);
+    let value;
+    switch (suffix) {
+      case '/commits/' + H: value = f.commitAuthor; break;
+      case '/issues/7/comments?per_page=100': value = f.creationComments; break;
+      case '/git/commits/' + B: value = f.baseCommit; break;
+      case '/git/trees/' + BASE_TREE + '?recursive=1': value = f.oldTree; break;
+      case '/git/trees/' + CANDIDATE_TREE + '?recursive=1': value = f.newTree; break;
+      case '/contents/' + C.VALIDATOR_PATH + '?ref=' + H:
+      case '/contents/' + C.VALIDATOR_PATH + '?ref=' + B: value = f.validatorBlob; break;
+      case '/actions/runs/101/attempts/1/jobs?per_page=100': value = f.validatorJobs; break;
+      case '/rulesets/' + M.RULESET_ID: value = f.ruleset; break;
+      case '/rules/branches/main?per_page=100&page=1': value = f.effective; break;
+      case '/commits/' + H + '/check-runs?filter=all&per_page=100': value = f.checkRuns; break;
+      default: {
+        const hash = suffix.match(/^\/git\/blobs\/([a-f0-9]{40})$/)?.[1];
+        if (!hash || !Object.hasOwn(f.blobs, hash)) return oldGet(path);
+        value = f.blobs[hash];
+      }
+    }
+    f.calls.push(path);
+    return structuredClone(value);
+  };
+  return f;
+}
+const runMerge = f => validateMerge({ env: f.env, event: f.event, get: f.get, now: () => f.clock });
+test('live preflight validates bot-authored candidate, exact SHA, four authentic checks and active pinned rules', async () => {
+  const f = liveFixture();
+  const result = await runMerge(f);
+  assert.equal(result.result, NOT_MERGED);
+  assert.ok(!result.mergeEnabled);
+  assert.equal(result.head, H);
+  assert.equal(result.base, B);
+  assert.equal(result.candidateBranch, f.pr.head.ref);
+  assert.deepEqual(result.jobs, M.REQUIRED);
+  assert.equal(result.validatorRunId, 101);
+  assert.equal(result.tree, CANDIDATE_TREE);
+  assert.equal(result.manifest, f.manifest);
+  assert.equal(result.creationReceiptId, f.creationReceipt.id);
+  assert.equal(f.calls.filter(p => p.endsWith('/issues/7/comments?per_page=100')).length, 2);
+  assert.equal(f.calls.filter(p => p.endsWith('/rulesets/' + M.RULESET_ID)).length, 2);
+  assert.equal(f.calls.filter(p => p.includes('/check-runs?')).length, 2);
+  // Rules-only gate is also reusable by the candidate creator.
+  await validateMainRules(f.get);
+});
+
+test('merge parser is explicitly opt-in; original validation cannot accept merge command', () => {
+  assert.throws(() => parseCommand(MERGE_BODY), { message: 'COMMAND_INVALID' });
+  assert.throws(() => parseCommand(BODY, 'merge'), { message: 'COMMAND_INVALID' });
+  assert.throws(() => parseCommand(MERGE_BODY, 'create'), { message: 'VERB_INVALID' });
+  assert.equal(parseCommand(MERGE_BODY, 'merge').head, H);
+});
+
+for (const [name, mutate, code] of [
+  ['human PR creator', f => f.pr.user = { id: C.OWNER_ID, login: 'jlee-ax' }, 'PR_NOT_BOT_CANDIDATE'],
+  ['wrong bot ID', f => f.pr.user.id = 1, 'PR_NOT_BOT_CANDIDATE'],
+  ['candidate branch wrong namespace', f => f.pr.head.ref = 'fix/candidate', 'PR_NOT_BOT_CANDIDATE'],
+  ['candidate branch invalid nonce', f => f.pr.head.ref += 'x', 'PR_NOT_BOT_CANDIDATE'],
+  ['candidate branch newline', f => f.pr.head.ref += '\n', 'PR_NOT_BOT_CANDIDATE'],
+  ['human commit author', f => f.commitAuthor.author.id = C.OWNER_ID, 'COMMIT_NOT_BOT_AUTHORED'],
+  ['no linked commit author', f => f.commitAuthor.author = null, 'COMMIT_NOT_BOT_AUTHORED'],
+  ['commit SHA mismatch', f => f.commitAuthor.sha = X, 'COMMIT_NOT_BOT_AUTHORED'],
+  ['human commit committer', f => f.commitAuthor.committer.id = C.OWNER_ID, 'COMMIT_NOT_BOT_AUTHORED'],
+  ['bot type mismatch', f => f.commitAuthor.author.type = 'User', 'COMMIT_NOT_BOT_AUTHORED'],
+  ['PR mergeability unknown', f => f.pr.mergeable = null, 'PR_MERGEABLE_NOT_CLEAN'],
+  ['PR not clean', f => f.pr.mergeable_state = 'blocked', 'PR_MERGEABLE_NOT_CLEAN'],
+  ['PR dirty', f => f.pr.mergeable_state = 'dirty', 'PR_MERGEABLE_NOT_CLEAN'],
+  ['PR body arbitrary suffix', f => f.pr.body += '\nextra', 'PR_CANDIDATE_BODY_INVALID'],
+  ['PR body wrong base', f => f.pr.body = candidateBody(CANDIDATE_TREE, f.manifest, X), 'PR_CANDIDATE_BODY_INVALID'],
+  ['PR body wrong tree', f => f.pr.body = candidateBody(X, f.manifest), 'HEAD_CANDIDATE_TREE_MISMATCH'],
+  ['actual Git commit tree replaced', f => f.commit.tree.sha = X, 'HEAD_CANDIDATE_TREE_MISMATCH'],
+  ['REST head tree mismatch', f => f.commitAuthor.commit.tree.sha = X, 'HEAD_CANDIDATE_TREE_MISMATCH'],
+  ['PR manifest mismatch', f => { f.pr.body = candidateBody(CANDIDATE_TREE, '0'.repeat(64));
+    f.creationReceipt.body = f.creationReceipt.body.replace(f.manifest, '0'.repeat(64)); }, 'MANIFEST_MISMATCH'],
+  ['candidate symlink mode', f => f.newTree.tree.find(e => e.type === 'blob').mode = '120000', 'TREE_MODE_INVALID'],
+  ['candidate executable mode', f => f.newTree.tree.find(e => e.type === 'blob').mode = '100755', 'TREE_MODE_INVALID'],
+  ['candidate deleted file', f => f.oldTree.tree.push(blobFixture('src/codex_memory_agent/deleted.py', 'a').entry), 'DELETE_NOT_ALLOWED'],
+  ['candidate oversized blob', f => f.newTree.tree.find(e => e.type === 'blob').size = 999999, 'CHANGE_NOT_ALLOWED'],
+  ['candidate changed blob content', f => f.blobs[Object.keys(f.blobs)[0]].content = 'AAAAAA==', 'BLOB_CONTENT_MISMATCH'],
+  ['comparison status inconsistent with tree', f => f.files[1].status = 'modified', 'CANDIDATE_COMPARISON_TREE_MISMATCH'],
+  ['comparison deletion', f => f.files[0].status = 'removed', 'CANDIDATE_PATH_OUTSIDE_SCOPE'],
+  ['comparison rename', f => Object.assign(f.files[0], { status: 'renamed', previous_filename: 'src/codex_memory_agent/previous.py' }), 'CANDIDATE_PATH_OUTSIDE_SCOPE'],
+  ['missing creation receipt', f => { f.creationComments.shift(); f.pr.comments--; }, 'CREATION_RECEIPT_MISSING_OR_DUPLICATED'],
+  ['forged owner creation receipt', f => f.creationReceipt.user = { id: C.OWNER_ID, login: 'jlee-ax', type: 'User' }, 'CREATION_RECEIPT_INVALID'],
+  ['receipt wrong bot ID', f => f.creationReceipt.user.id = 2, 'CREATION_RECEIPT_INVALID'],
+  ['receipt wrong actor type', f => f.creationReceipt.user.type = 'User', 'CREATION_RECEIPT_INVALID'],
+  ['receipt altered body', f => f.creationReceipt.body += 'x', 'CREATION_RECEIPT_INVALID'],
+  ['receipt wrong manifest', f => f.creationReceipt.body = f.creationReceipt.body.replace(f.manifest, '0'.repeat(64)), 'CREATION_RECEIPT_INVALID'],
+  ['receipt wrong nonce', f => f.creationReceipt.body += 'f', 'CREATION_RECEIPT_INVALID'],
+  ['receipt edited timestamp', f => f.creationReceipt.updated_at = '2026-12-23T23:59:00Z', 'CREATION_RECEIPT_INVALID'],
+  ['receipt invalid timestamp', f => f.creationReceipt.created_at = f.creationReceipt.updated_at = 'invalid', 'CREATION_RECEIPT_INVALID'],
+  ['receipt newer than approval', f => f.creationReceipt.created_at = f.creationReceipt.updated_at = '2026-12-24T00:01:00Z', 'CREATION_RECEIPT_INVALID'],
+  ['receipt wrong issue', f => f.creationReceipt.issue_url += '0', 'CREATION_RECEIPT_INVALID'],
+  ['receipt wrong app', f => f.creationReceipt.performed_via_github_app.id = 1, 'CREATION_RECEIPT_INVALID'],
+  ['receipt invalid ID', f => f.creationReceipt.id = 0, 'CREATION_RECEIPT_INVALID'],
+  ['duplicate receipt', f => { f.creationComments.push({ ...f.creationReceipt, id: 56 }); f.pr.comments++; }, 'CREATION_RECEIPT_MISSING_OR_DUPLICATED'],
+  ['truncated receipt list', f => f.pr.comments += 1, 'CREATION_RECEIPT_LIST_INCOMPLETE'],
+  ['receipt list page limit', f => { while(f.creationComments.length < 100) f.creationComments.push({ body: 'other' }); f.pr.comments = 100; }, 'CREATION_RECEIPT_LIST_INCOMPLETE'],
+  ['config change', f => f.files[0].filename = 'pyproject.toml', 'CANDIDATE_PATH_OUTSIDE_SCOPE'],
+  ['arbitrary src package', f => f.files[0].filename = 'src/other/evil.py', 'CANDIDATE_PATH_OUTSIDE_SCOPE'],
+  ['docs executable', f => f.files[0].filename = 'docs/evil.py', 'CANDIDATE_PATH_OUTSIDE_SCOPE'],
+  ['path traversal', f => f.files[0].filename = 'tests/../hidden.py', 'CANDIDATE_PATH_OUTSIDE_SCOPE'],
+  ['path newline', f => f.files[0].filename += '\n', 'CANDIDATE_PATH_OUTSIDE_SCOPE'],
+  ['rename from config', f => Object.assign(f.files[0], { status:'renamed', previous_filename:'pyproject.toml' }), 'CANDIDATE_PATH_OUTSIDE_SCOPE'],
+  ['duplicate immutable paths', f => f.files[1].filename = f.files[0].filename, 'CANDIDATE_PATH_OUTSIDE_SCOPE'],
+  ['validator workflow blob altered', f => f.validatorBlob.sha = X, 'VALIDATOR_DEFINITION_CHANGED'],
+  ['validator missing', f => { f.runs.workflow_runs.pop(); f.runs.total_count--; }, 'CI_MISSING'],
+  ['validator pending', f => f.runs.workflow_runs[1].status = 'queued', 'CI_LATEST_NOT_SUCCESSFUL'],
+  ['validator bad tuple', f => f.runs.workflow_runs[1].pull_requests[0].base.sha = X, 'CI_TUPLE_MISMATCH'],
+  ['validator job missing', f => f.validatorJobs.jobs = [], 'CI_MATRIX_INCOMPLETE'],
+  ['validator test skipped', f => f.validatorJobs.jobs[0].steps[0].conclusion = 'skipped', 'CI_REQUIRED_STEP_NOT_SUCCESSFUL'],
+  ['missing authenticated check', f => { f.checkRuns.check_runs.pop(); f.checkRuns.total_count--; }, 'CHECK_RUN_MISSING_FORGED_OR_NEWER'],
+  ['fake GitHub Actions app', f => f.checkRuns.check_runs[0].app.id = 1, 'CHECK_RUN_MISSING_FORGED_OR_NEWER'],
+  ['wrong check suite', f => f.checkRuns.check_runs[0].check_suite.id = 1, 'CHECK_RUN_NOT_AUTHENTIC_SUCCESS'],
+  ['forged details URL', f => f.checkRuns.check_runs[0].details_url += '/fake', 'CHECK_RUN_NOT_AUTHENTIC_SUCCESS'],
+  ['check pending', f => f.checkRuns.check_runs[0].status = 'queued', 'CHECK_RUN_NOT_AUTHENTIC_SUCCESS'],
+  ['check latest unsuccessful', f => {
+    f.checkRuns.check_runs.push({ ...f.checkRuns.check_runs[0], id: 205, conclusion: 'failure' });
+    f.checkRuns.total_count++;
+  }, 'CHECK_RUN_MISSING_FORGED_OR_NEWER'],
+  ['truncated check run listing', f => f.checkRuns.total_count++, 'CHECK_RUN_LIST_INCOMPLETE'],
+  ['changed ruleset timestamp', f => f.ruleset.updated_at = '2026-12-24T14:21:57Z', 'RULESET_NOT_PINNED_OR_BYPASS'],
+  ['bypass list nonempty', f => f.ruleset.bypass_actors.push({ actor_id: M.BOT.id }), 'RULESET_NOT_PINNED_OR_BYPASS'],
+  ['bypass permitted', f => f.ruleset.current_user_can_bypass = 'always', 'RULESET_NOT_PINNED_OR_BYPASS'],
+  ['inactive ruleset', f => f.ruleset.enforcement = 'evaluate', 'RULESET_NOT_PINNED_OR_BYPASS'],
+  ['ruleset wrong branch', f => f.ruleset.conditions.ref_name.include = ['refs/heads/dev'], 'RULESET_NOT_PINNED_OR_BYPASS'],
+  ['strict check disabled in ruleset', f => f.ruleset.rules[3].parameters.strict_required_status_checks_policy = false, 'RULES_CHECKS_NOT_STRICT'],
+  ['check source unpinned', f => f.ruleset.rules[3].parameters.required_status_checks[0].integration_id = 0, 'RULES_CHECKS_NOT_STRICT'],
+  ['deletion rule removed', f => f.ruleset.rules.shift(), 'RULES_MISSING_OR_CHANGED'],
+  ['pull request rule missing', f => f.effective.splice(2, 1), 'RULES_MISSING_OR_CHANGED'],
+  ['effective rules not from pinned ID', f => f.effective[0].ruleset_id = 2, 'EFFECTIVE_RULES_MISMATCH'],
+  ['effective checks not strict', f => f.effective[3].parameters.strict_required_status_checks_policy = false, 'RULES_CHECKS_NOT_STRICT'],
+]) {
+  test('merge preflight rejects ' + name, async () => {
+    const f = liveFixture();
+    mutate(f);
+    await assert.rejects(runMerge(f), { message: code });
+  });
+}
+test('merge preflight accepts absent bypass fields only with exact pinned rules and timestamp', async () => {
+  const f = liveFixture();
+  delete f.ruleset.bypass_actors;
+  delete f.ruleset.current_user_can_bypass;
+  assert.equal((await runMerge(f)).result, NOT_MERGED);
+});
+for (const [name, suffix, mutate, code] of [
+  ['late PR body replaced', '/pulls/7',
+    f => f.pr.body = candidateBody(CANDIDATE_TREE, '0'.repeat(64)), 'PR_CANDIDATE_BODY_CHANGED'],
+  ['late PR no longer clean', '/pulls/7',
+    f => f.pr.mergeable_state = 'blocked', 'PR_MERGEABLE_NOT_CLEAN'],
+  ['late creation receipt replacement', '/issues/7/comments?per_page=100',
+    f => f.creationReceipt.id = 56, 'CREATION_RECEIPT_CHANGED'],
+  ['late creation receipt deletion', '/issues/7/comments?per_page=100',
+    f => f.creationComments.shift(), 'CREATION_RECEIPT_LIST_INCOMPLETE'],
+  ['late creation receipt edit', '/issues/7/comments?per_page=100',
+    f => f.creationReceipt.updated_at = '2026-12-24T00:01:00Z', 'CREATION_RECEIPT_INVALID'],
+  ['late ruleset update', '/rulesets/' + M.RULESET_ID,
+    f => f.ruleset.updated_at = '2026-12-24T14:22:00+09:00', 'RULESET_NOT_PINNED_OR_BYPASS'],
+  ['late effective rule removed', '/rules/branches/main?per_page=100&page=1',
+    f => f.effective.pop(), 'RULES_MISSING_OR_CHANGED'],
+  ['late new failed check', '/commits/' + H + '/check-runs?filter=all&per_page=100',
+    f => { f.checkRuns.check_runs.push({ ...f.checkRuns.check_runs[0], id: 205, status: 'queued' }); f.checkRuns.total_count++; },
+    'CHECK_RUN_MISSING_FORGED_OR_NEWER'],
+]) {
+  test('merge preflight rejects ' + name, async () => {
+    const f = liveFixture(), oldGet = f.get;
+    let reads = 0;
+    f.get = path => {
+      if (path.endsWith(suffix) && ++reads === 2) mutate(f);
+      return oldGet(path);
+    };
+    await assert.rejects(runMerge(f), { message: code });
+  });
+}
+
+// Shared with the integrated local live runner tests.
+module.exports = { liveFixture };
+
+// Required CI entrypoint also executes live controller and candidate suites.
+require("./grace-candidate-gate.test.cjs");
+require("./grace-live-runner.test.cjs");
