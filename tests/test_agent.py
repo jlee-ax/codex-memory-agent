@@ -382,6 +382,126 @@ def test_constructed_connection_is_owned(monkeypatch: pytest.MonkeyPatch) -> Non
     assert connection.was_closed
 
 
+def test_owned_connection_close_failure_releases_agent_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection = MemoryDrivenConnection()
+    agent = TaxonomyAgent(connection, own_connection=True)
+    result = agent.run(["Write reports"], "Group writing", directory=tmp_path)
+    memory = agent._memory()
+    original_close = connection.close
+    attempts = 0
+
+    def fail_close() -> None:
+        nonlocal attempts
+        attempts += 1
+        raise OSError("App Server cleanup failed")
+
+    monkeypatch.setattr(connection, "close", fail_close)
+    try:
+        with pytest.raises(OSError, match="App Server cleanup failed"):
+            agent.close()
+
+        assert agent.closed
+        with pytest.raises(RuntimeError, match="cannot schedule new futures"):
+            agent._executor.submit(lambda: None)
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            memory.snapshot()
+        with pytest.raises(AgentStateError):
+            agent.prepare(["Write letters"], "Group writing", directory=tmp_path)
+        agent.close()
+        assert attempts == 1
+    finally:
+        monkeypatch.setattr(connection, "close", original_close)
+        agent.close()
+
+    with TaxonomyAgent(MemoryDrivenConnection()) as restored:
+        resumed = restored.run(["Write reports"], "Group writing", directory=tmp_path)
+        assert resumed["assignments"] == result["assignments"]
+        assert mapping(resumed["status"])["complete"] is True
+
+
+@pytest.mark.parametrize("own_connection", [False, True])
+def test_close_timeout_leaves_running_job_intact_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, own_connection: bool
+) -> None:
+    release = threading.Event()
+
+    class GatedConnection(MemoryDrivenConnection):
+        def run_turn(
+            self,
+            prompt: str,
+            dynamic_tools: list[Message],
+            tool_handler: Callable[[str, Message], JSON],
+            model: str | None = None,
+            timeout: float = 300,
+            cancel_event: threading.Event | None = None,
+            on_event: Callable[[Message], None] | None = None,
+        ) -> str:
+            self.entered.set()
+            assert release.wait(timeout=5)
+            assert cancel_event is not None and cancel_event.is_set()
+            assert mapping(tool_handler("memory_status", {}))["pending"] == 1
+            raise TurnCancelled("Stopped")
+
+    connection = GatedConnection()
+    agent = TaxonomyAgent(connection, own_connection=own_connection)
+    agent.start(["Write reports"], "Group writing", directory=tmp_path)
+    memory = agent._memory()
+    stop = agent.stop
+    try:
+        assert connection.entered.wait(timeout=5)
+        with monkeypatch.context() as patch:
+            patch.setattr(agent, "stop", lambda: stop(timeout=0))
+            with pytest.raises(TimeoutError):
+                agent.close()
+
+        assert agent.running
+        assert not agent.closed
+        assert not connection.was_closed
+        assert memory.snapshot()["pending"] == 1
+        release.set()
+        agent.wait(timeout=5)
+        agent.close()
+        assert agent.closed
+        assert connection.was_closed is own_connection
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            memory.snapshot()
+    finally:
+        release.set()
+        agent.close()
+
+
+def test_close_propagates_worker_failure_and_releases_resources(tmp_path: Path) -> None:
+    class FailingConnection(MemoryDrivenConnection):
+        def run_turn(
+            self,
+            prompt: str,
+            dynamic_tools: list[Message],
+            tool_handler: Callable[[str, Message], JSON],
+            model: str | None = None,
+            timeout: float = 300,
+            cancel_event: threading.Event | None = None,
+            on_event: Callable[[Message], None] | None = None,
+        ) -> str:
+            self.entered.set()
+            assert cancel_event is not None and cancel_event.wait(timeout=5)
+            raise OSError("Worker failed during cancellation")
+
+    connection = FailingConnection()
+    agent = TaxonomyAgent(connection, own_connection=True)
+    agent.start(["Write reports"], "Group writing", directory=tmp_path)
+    memory = agent._memory()
+    assert connection.entered.wait(timeout=5)
+    with pytest.raises(OSError, match="Worker failed during cancellation"):
+        agent.close()
+    assert agent.closed
+    assert connection.was_closed
+    with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+        memory.snapshot()
+    agent.close()
+
+
 def test_wait_requires_started_job() -> None:
     # Given
     with TaxonomyAgent(MemoryDrivenConnection()) as agent:
