@@ -1,0 +1,63 @@
+name: Grace readback diagnostic (temporary)
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/grace-readback-diagnostic-temporary.yml']
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: read
+  checks: read
+  statuses: read
+jobs:
+  read-only-proof:
+    if: >-
+      github.repository_id == '1428589405' &&
+      github.event.pull_request.head.repo.id == 1428589405 &&
+      github.event.pull_request.head.ref == 'grace/setup-merge-event-20261224'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify already merged PR 14 through read-only Actions token
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node - <<'JS'
+          const assert=require('node:assert/strict');
+          const {reconcileMerge,reader,makeRequest,constants:C}=require('./.github/scripts/grace-live-runner.cjs');
+          const {validateMainRules}=require('./.github/scripts/grace-merge-gate.cjs');
+          (async()=>{
+            const base='21648a006b89aebdaec05ffac8bcead965946a72';
+            const head='389d02455aa3d84cfdbdaf1e07cbadda98b2536c';
+            const accepted='4886e44a78a51ee442e71a2504c89c749cf6afdc';
+            const tree='6113889457cc16cb0fe49f10b6428cb6011f768d';
+            const get=reader(makeRequest(),process.env.GH_TOKEN);
+            const prPath=C.ROOT+'/pulls/14';
+            const comment=await get(C.ROOT+'/issues/comments/8024007434');
+            assert.equal(comment.id,8024007434);
+            assert.equal(comment.user.id,298689536);
+            assert.equal(comment.created_at,'2026-12-24T06:48:56Z');
+            assert.equal(comment.updated_at,comment.created_at);
+            assert.equal(comment.body,'/grace-maintainer merge repo='+C.REPO+' pr=14 head='+head+' base='+base+' method=squash');
+            const pr=await get(prPath);
+            assert.equal(pr.merged,true);
+            if(pr.merge_commit_sha!=null)assert.equal(pr.merge_commit_sha,accepted);
+            if(pr.merged_by!=null){assert.equal(pr.merged_by.id,C.BOT_ID);assert.equal(pr.merged_by.login,C.BOT_LOGIN);assert.equal(pr.merged_by.type,'Bot');}
+            console.log('ACTUAL_PR_FIELDS', JSON.stringify({merged:true,actorMissing:pr.merged_by==null,shaMissing:pr.merge_commit_sha==null}));
+            const ctx={event:{comment},now:Date.now,report:(...xs)=>console.log(...xs)};
+            const receipt={pr:14,base,head,method:'squash'};
+            // Force only the observed absent-SHA condition; every other field,
+            // including the independent event/commit/main/rules is fetched live.
+            const result=await reconcileMerge({ctx,receipt,submission:{accepted,tree},get:async path=>{
+              const payload=await get(path);
+              if(path===prPath){if(payload.merge_commit_sha!=null)assert.equal(payload.merge_commit_sha,accepted);return {...payload,merge_commit_sha:null};}
+              return payload;
+            },sleep:async ms=>new Promise(r=>setTimeout(r,ms)),gates:{validateMainRules}});
+            assert.equal(result.result,'BOT_PR_MERGED');assert.equal(result.commit,accepted);
+            console.log('HISTORICAL_READONLY_PROOF',result.commit);
+          })().catch(e=>{console.error('READONLY_PROOF_FAILED',typeof e.message==='string'&&/^[A-Z][A-Z0-9_]{2,100}$/.test(e.message)?e.message:'ASSERT_OR_READ_FAILED');process.exitCode=1;});
+          JS
