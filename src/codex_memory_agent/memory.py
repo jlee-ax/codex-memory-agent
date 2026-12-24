@@ -319,14 +319,27 @@ class TaxonomyMemory:
             "next_offset": None,
             "oversized": False,
         }
-        while True:
-            page["next_offset"] = offset + len(rows) if offset + len(rows) < total else None
-            if len(json.dumps(page, ensure_ascii=True)) <= 60_000:
-                return page
-            if len(rows) <= 1:
-                page["oversized"] = True
-                return page
-            rows.pop()
+        def fits(count: int) -> bool:
+            page["rows"] = rows[:count]
+            page["next_offset"] = offset + count if offset + count < total else None
+            return len(json.dumps(page, ensure_ascii=True)) <= 60_000
+
+        if fits(len(rows)):
+            return page
+        if len(rows) <= 1:
+            page["oversized"] = True
+            return page
+        # Find the largest fitting prefix without serializing and dropping one
+        # row at a time. Keep a singleton whole even when it exceeds the budget.
+        lower, upper = 1, len(rows) - 1
+        while lower < upper:
+            middle = (lower + upper + 1) // 2
+            if fits(middle):
+                lower = middle
+            else:
+                upper = middle - 1
+        page["oversized"] = not fits(lower)
+        return page
 
     @synchronized
     def call_tool(self, name: str, arguments: Record) -> Record:
