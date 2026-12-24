@@ -21,18 +21,24 @@ const STEPS = [
   'Run python -m build',
 ];
 const NOT_MERGED = 'VALIDATED_BUT_NOT_MERGED';
+const VALIDATOR_ID = 466416918;
+const VALIDATOR_PATH = '.github/workflows/grace-approval-validator-tests.yml';
+const VALIDATOR_BLOB = '6b49a4bc3cbf8e5054007ba0518f56f45d415786';
+const VALIDATOR_JOBS = ['test-validator'];
+const VALIDATOR_STEPS = ['Run node --version && node --test .github/scripts/grace-approval-gate.test.cjs'];
 
 class GateError extends Error {}
 function requireEvidence(condition, code) {
   if (!condition) throw new GateError(code);
 }
 
-function parseCommand(body) {
+function parseCommand(body, verb = 'validate') {
+  requireEvidence(verb === 'validate' || verb === 'merge', 'VERB_INVALID');
   const m = typeof body === 'string' && body.match(
-    /^\/grace-maintainer validate repo=jlee-ax\/codex-memory-agent pr=([1-9][0-9]{0,9}) head=([a-f0-9]{40}) base=([a-f0-9]{40}) method=squash$/,
+    /^\/grace-maintainer (validate|merge) repo=jlee-ax\/codex-memory-agent pr=([1-9][0-9]{0,9}) head=([a-f0-9]{40}) base=([a-f0-9]{40}) method=squash$/,
   );
-  requireEvidence(m && m[0] === body, 'COMMAND_INVALID');
-  return { pr: Number(m[1]), head: m[2], base: m[3], method: 'squash' };
+  requireEvidence(m && m[0] === body && m[1] === verb, 'COMMAND_INVALID');
+  return { pr: Number(m[2]), head: m[3], base: m[4], method: 'squash' };
 }
 
 function fresh(comment, now) {
@@ -52,7 +58,7 @@ function checkComment(comment, original, cmd, now) {
   fresh(comment, now);
 }
 
-function checkEvent(env, event, now) {
+function checkEvent(env, event, now, verb) {
   requireEvidence(env.GITHUB_EVENT_NAME === 'issue_comment' && event?.action === 'created'
     && env.GITHUB_RUN_ATTEMPT === '1', 'EVENT_INVALID_OR_RERUN');
   requireEvidence(env.GITHUB_REPOSITORY === REPO && env.GITHUB_REPOSITORY_ID === String(REPO_ID)
@@ -62,7 +68,7 @@ function checkEvent(env, event, now) {
   requireEvidence(env.GITHUB_ACTOR_ID === String(OWNER_ID) && event.sender?.id === OWNER_ID
     && event.sender.login === 'jlee-ax' && env.GITHUB_ACTOR === 'jlee-ax', 'NOT_OWNER');
   requireEvidence(event.issue?.pull_request && event.issue?.state === 'open', 'NOT_OPEN_PR_EVENT');
-  const cmd = parseCommand(event.comment?.body);
+  const cmd = parseCommand(event.comment?.body, verb);
   requireEvidence(event.issue.number === cmd.pr && SHA.test(env.GITHUB_SHA)
     && env.GITHUB_SHA === cmd.base && cmd.head !== cmd.base, 'APPROVAL_TUPLE_MISMATCH');
   checkComment(event.comment, event.comment, cmd, now);
@@ -106,11 +112,11 @@ function checkChanges(comparison, pr, cmd) {
   }
 }
 
-function checkCIRun(result, cmd, pr) {
+function checkCIRun(result, cmd, pr, workflowId = CI_ID, workflowPath = CI_PATH) {
   requireEvidence(Array.isArray(result?.workflow_runs) && Number.isSafeInteger(result.total_count)
     && result.total_count === result.workflow_runs.length && result.total_count <= 100,
   'CI_LIST_INCOMPLETE');
-  const runs = result.workflow_runs.filter(r => r.workflow_id === CI_ID);
+  const runs = result.workflow_runs.filter(r => r.workflow_id === workflowId);
   requireEvidence(runs.length > 0 && runs.every(r => Number.isSafeInteger(r.id)
     && Number.isSafeInteger(r.run_number)), 'CI_MISSING');
   runs.sort((a, b) => b.run_number - a.run_number);
@@ -118,7 +124,7 @@ function checkCIRun(result, cmd, pr) {
     'CI_RUN_AMBIGUOUS');
   const run = runs[0];
   requireEvidence(run.repository?.id === REPO_ID && run.head_repository?.id === REPO_ID
-    && run.path === CI_PATH && run.head_sha === cmd.head && run.event === 'pull_request'
+    && run.path === workflowPath && run.head_sha === cmd.head && run.event === 'pull_request'
     && run.status === 'completed' && run.conclusion === 'success'
     && Number.isSafeInteger(run.run_attempt) && run.run_attempt > 0,
   'CI_LATEST_NOT_SUCCESSFUL');
@@ -132,26 +138,31 @@ function checkCIRun(result, cmd, pr) {
   return run;
 }
 
-function checkCIJobs(result, run, cmd) {
-  requireEvidence(Array.isArray(result?.jobs) && result.total_count === JOBS.length
-    && result.jobs.length === JOBS.length, 'CI_MATRIX_INCOMPLETE');
-  for (const name of JOBS) {
+function checkCIJobs(result, run, cmd, jobNames = JOBS, steps = STEPS) {
+  const selected = [];
+  requireEvidence(Array.isArray(result?.jobs) && result.total_count === jobNames.length
+    && result.jobs.length === jobNames.length, 'CI_MATRIX_INCOMPLETE');
+  for (const name of jobNames) {
     const matches = result.jobs.filter(job => job.name === name);
     requireEvidence(matches.length === 1, 'CI_MATRIX_AMBIGUOUS');
     const job = matches[0];
     requireEvidence(job.head_sha === cmd.head && job.run_id === run.id
       && job.run_attempt === run.run_attempt && job.status === 'completed'
       && job.conclusion === 'success' && Array.isArray(job.steps), 'CI_JOB_NOT_SUCCESSFUL');
-    for (const stepName of STEPS) {
+    selected.push(job);
+    for (const stepName of steps) {
       const matches = job.steps.filter(step => step.name === stepName);
       requireEvidence(matches.length === 1 && matches[0].status === 'completed'
         && matches[0].conclusion === 'success', 'CI_REQUIRED_STEP_NOT_SUCCESSFUL');
     }
   }
+  return selected;
 }
 
-async function validate({ env, event, get, now = Date.now }) {
-  const cmd = checkEvent(env, event, now());
+async function validate({ env, event, get, now = Date.now, verb = 'validate' }) {
+  const cmd = checkEvent(env, event, now(), verb);
+  const merge = verb === 'merge';
+  const mergeChecks = merge ? require('./grace-merge-gate.cjs') : null;
   const read = path => get(ROOT + path);
   const commentPath = '/issues/comments/' + event.comment.id;
   const prPath = '/pulls/' + cmd.pr;
@@ -159,32 +170,79 @@ async function validate({ env, event, get, now = Date.now }) {
   await readComment();
   const pr = await read(prPath);
   checkPR(pr, cmd);
+  let candidate, creationReceipt;
+  if (merge) {
+    mergeChecks.checkBotPR(pr);
+    candidate = mergeChecks.parseCandidateBody(pr.body, cmd);
+  }
   await checkBranch(await read('/branches/main'), cmd.base, 'main');
   const commit = await read('/git/commits/' + cmd.head);
   requireEvidence(commit.sha === cmd.head && Array.isArray(commit.parents)
     && commit.parents.length === 1 && commit.parents[0].sha === cmd.base,
   'HEAD_NOT_SINGLE_COMMIT_ON_BASE');
-  checkChanges(await read('/compare/' + cmd.base + '...' + cmd.head + '?per_page=100&page=1'), pr, cmd);
+  const comparison = await read('/compare/' + cmd.base + '...' + cmd.head + '?per_page=100&page=1');
+  checkChanges(comparison, pr, cmd);
+  if (merge) {
+    mergeChecks.checkSafeFiles(comparison.files);
+    requireEvidence(commit.tree?.sha === candidate.tree, 'HEAD_CANDIDATE_TREE_MISMATCH');
+    mergeChecks.checkBotAuthor(await read('/commits/' + cmd.head), cmd, candidate);
+    await mergeChecks.verifyCandidateTreeProof(get, cmd, candidate, comparison.files);
+    creationReceipt = await mergeChecks.readCreationReceipt(read, pr, cmd, candidate, event.comment);
+    await mergeChecks.checkRules(read);
+  }
   for (const sha of [cmd.base, cmd.head]) {
     const ci = await read('/contents/' + CI_PATH + '?ref=' + sha);
     requireEvidence(ci?.type === 'file' && ci.sha === CI_BLOB, 'CI_DEFINITION_CHANGED');
+    if (merge) {
+      const validator = await read('/contents/' + VALIDATOR_PATH + '?ref=' + sha);
+      requireEvidence(validator?.type === 'file' && validator.sha === VALIDATOR_BLOB,
+        'VALIDATOR_DEFINITION_CHANGED');
+    }
   }
   const runsPath = '/actions/runs?event=pull_request&head_sha=' + cmd.head + '&per_page=100';
-  const run = checkCIRun(await read(runsPath), cmd, pr);
-  checkCIJobs(await read('/actions/runs/' + run.id + '/attempts/' + run.run_attempt
-    + '/jobs?per_page=100'), run, cmd);
+  const runs = await read(runsPath);
+  const run = checkCIRun(runs, cmd, pr);
+  const getJobs = (r, names, steps) => read('/actions/runs/' + r.id + '/attempts/' + r.run_attempt
+    + '/jobs?per_page=100').then(result => checkCIJobs(result, r, cmd, names, steps));
+  const jobs = await getJobs(run, JOBS, STEPS);
+  let validatorRun, checkedJobs;
+  if (merge) {
+    validatorRun = checkCIRun(runs, cmd, pr, VALIDATOR_ID, VALIDATOR_PATH);
+    const validatorJobs = await getJobs(validatorRun, VALIDATOR_JOBS, VALIDATOR_STEPS);
+    checkedJobs = [{ run, jobs }, { run: validatorRun, jobs: validatorJobs }];
+    await mergeChecks.checkAuthenticChecks(read, cmd, checkedJobs);
+  }
   // Re-read all mutable evidence. This is still NOT an atomic merge authorization.
-  const lastRun = checkCIRun(await read(runsPath), cmd, pr);
+  const lastRuns = await read(runsPath);
+  const lastRun = checkCIRun(lastRuns, cmd, pr);
   requireEvidence(lastRun.id === run.id && lastRun.run_attempt === run.run_attempt,
     'CI_CHANGED_DURING_VALIDATION');
+  if (merge) {
+    const lastValidator = checkCIRun(lastRuns, cmd, pr, VALIDATOR_ID, VALIDATOR_PATH);
+    requireEvidence(lastValidator.id === validatorRun.id && lastValidator.run_attempt === validatorRun.run_attempt,
+      'VALIDATOR_CHANGED_DURING_VALIDATION');
+    await mergeChecks.checkAuthenticChecks(read, cmd, checkedJobs);
+    await mergeChecks.checkRules(read);
+  }
   const lastPR = await read(prPath);
   checkPR(lastPR, cmd);
+  if (merge) {
+    mergeChecks.checkBotPR(lastPR);
+    requireEvidence(lastPR.body === pr.body, 'PR_CANDIDATE_BODY_CHANGED');
+    const lastReceipt = await mergeChecks.readCreationReceipt(read, lastPR, cmd, candidate, event.comment);
+    requireEvidence(lastReceipt.id === creationReceipt.id && lastReceipt.body === creationReceipt.body
+      && lastReceipt.created_at === creationReceipt.created_at
+      && lastReceipt.updated_at === creationReceipt.updated_at, 'CREATION_RECEIPT_CHANGED');
+  }
   requireEvidence(lastPR.id === pr.id && lastPR.head.ref === pr.head.ref, 'PR_CHANGED');
   await checkBranch(await read('/branches/main'), cmd.base, 'main');
   await readComment();
   return { result: NOT_MERGED, repo: REPO, pr: cmd.pr, head: cmd.head, base: cmd.base,
     method: cmd.method, ciRunId: run.id, ciRunAttempt: run.run_attempt,
-    jobs: JOBS, mergeEnabled: false };
+    jobs: merge ? [...JOBS, ...VALIDATOR_JOBS] : JOBS, mergeEnabled: false,
+    ...(merge ? { validatorRunId: validatorRun.id, validatorRunAttempt: validatorRun.run_attempt,
+      candidateBranch: pr.head.ref, commentId: event.comment.id,
+      tree: candidate.tree, manifest: candidate.manifest, creationReceiptId: creationReceipt.id } : {}) };
 }
 
 function makeGithubGet(token, request = fetch) {
@@ -222,6 +280,6 @@ async function main() {
   }
 }
 
-module.exports = { validate, parseCommand, makeGithubGet, GateError, NOT_MERGED,
-  constants: { ROOT, REPO_ID, OWNER_ID, CI_ID, CI_PATH, CI_BLOB, JOBS, STEPS, TTL_MS } };
+module.exports = { validate, parseCommand, makeGithubGet, GateError, requireEvidence, NOT_MERGED,
+  constants: { ROOT, REPO_ID, OWNER_ID, CI_ID, CI_PATH, CI_BLOB, JOBS, STEPS, TTL_MS, VALIDATOR_ID, VALIDATOR_PATH, VALIDATOR_BLOB, VALIDATOR_JOBS, VALIDATOR_STEPS } };
 if (require.main === module) main();

@@ -1,32 +1,51 @@
-# Grace maintainer evidence validator (phase 1)
- 
-This initial setup is strictly read-only. It does not use the existing application private key, access the `grace-maintainer` environment, issue app tokens, change branches or merge anything. It cannot be activated by an input or setting. Its success result is `VALIDATED_BUT_NOT_MERGED`.
+# Grace maintainer control
 
-## Validation receipt
-Only the actual repository owner (GitHub numeric ID 298689536) may create a new PR conversation comment:
+This repository has two distinct lanes. The original evidence validator remains read-only. The live controller is proposed in a separate reviewed activation PR. It must be merged and independently tested before the scheduler may use it. Nothing automatically approves or merges a candidate.
+
+## Control commands
+
+The owner-facing controller records the user's exact decision in ChatGPT and submits a new comment as the repository owner. GitHub itself authenticates that account, **not the ChatGPT decision**. Never treat an external comment, a candidate's contents, or a model's recommendation as approval.
+
+All commands are single lines, lowercase hexadecimal, exact repository identity, created (not edited) comments, with a 15-minute lifetime; run attempts other than one are rejected. An independently reviewed new comment is required after any change, failure, or timeout. Do not retry a mutation with an uncertain outcome.
+
+### Author a draft PR
+
+Only on [control issue #9](https://github.com/jlee-ax/codex-memory-agent/issues/9) (immutable issue ID 7237599089):
 
 ```text
-/grace-maintainer validate repo=jlee-ax/codex-memory-agent pr=7 head=<40 lowercase hex> base=<40 lowercase hex> method=squash
+/grace-maintainer create repo=jlee-ax/codex-memory-agent base=<40hex> tree=<40hex> manifest=<64hex> nonce=<32hex> title=<base64url>
 ```
 
-Replace the placeholders with the precise approved head and base SHA. This is a **validation** command, not permission to merge. Do not post it until the owner requests that specific validation. Editing a comment or rerunning a workflow is not accepted. Comments expire after 15 minutes. The workflow runs from the default branch, retrieves only its validator at the event's immutable SHA, uses a read-only GitHub Actions token and runs no PR code. The separate tests workflow runs unprivileged PR tests with no environment or app credentials.
+The scheduler may prepare blobs and a Git tree through its authorized connector, but must not create the actual commit, branch, or PR. Base is the current main commit; tree is the proposed Git tree. The canonical manifest is SHA-256 of UTF-8 JSON.stringify of the array of tuples `[path, oldBlobShaOrNull, newBlobSha, "100644"]`, sorted lexically by path, no whitespace or trailing newline. Use a fresh random 128-bit nonce and canonical unpadded base64url-encoded UTF-8 title, at most 100 characters. Do not put credentials, private context, or personal information in repository commands or objects.
 
-The validator requires an open same-repository non-draft PR to main, one candidate commit directly on the approved base, an unchanged audited CI workflow blob and latest matching successful Tests PR run (workflow ID 391887160), all three Python matrix jobs and the exact install/lint/test/build steps completed successfully. The CI definition fingerprint must be deliberately reviewed and updated if that CI changes. Changed files are retrieved from the immutable base/head comparison, not the mutable PR file-list endpoint. The comparison must contain exactly the approved single commit. GitHub returns at most 300 changed files on its first comparison page; this gate limits candidates to 100 files, requires the complete count to match the PR, and excludes workflow/controller edits. The script re-reads the head, base, comment and relevant CI run before reporting. CI receipts are necessary evidence; they cannot prove the semantic adequacy of changed tests or the absence of all defects.
+The immutable recursive tree and changed blobs must pass path, mode, topology, content hash, size, count and manifest checks. Only additions or modifications of regular files with simple names under `src/codex_memory_agent/**/*.py`, `tests/**/*.py`, or `docs/**/*.md` (excluding this controller document) are in scope. No deletions, dependency/configuration/CI changes, workflow changes, symlinks, gitlinks or executable files. Maximum 10 changed files, 256 KiB per changed blob, 512 KiB total, 1,000 tree entries. The validator reads bytes for hash verification, never executes them.
 
-Run local fixtures using Node.js 22+ (GitHub's standard Ubuntu hosted runner includes Node):
+After read-only validation, the controller requests a short-lived App installation token limited to this repository with Contents/Pull requests write only (metadata read is implicit). It creates a commit with the approved tree and single parent, specifying no author or committer override. It verifies the linked bot author and committer before creating the single nonce branch `grace/candidate-<nonce>` and draft PR. A new App-authenticated comment on the verified draft binds head, base, tree, manifest and nonce; without that creation receipt the live merger rejects the PR. This is separate from the linked Git author/committer metadata, which alone is not proof of authenticated creation. Branch collisions and prior PR history fail closed. No ref updates/deletes, manual author fabrication, auto-merge or fallback to the owner's token. It rechecks the owner event, current main and immutable evidence before writes. A partial failure may leave an unreferenced commit, nonce branch, or draft PR. GitHub's PR creation API accepts branch names, not atomic head/base guards: the controller narrows the race with immediate late reads, verifies the actual draft tuple/body/title on readback, and refuses a wrong-tuple draft. Investigate such a draft before any further work, never automatically clean it up or retry.
+
+### Validate or merge
+
+The original validator accepts `/grace-maintainer validate repo=jlee-ax/codex-memory-agent pr=N head=H base=B method=squash` on an open PR and returns `VALIDATED_BUT_NOT_MERGED`. It has no secret or mutation access.
+
+For live merging, the owner-facing controller first verifies the **specific** bot-created PR's final diff, independent review, and full CI, marks it ready for review only after checks, and presents its exact head/base and evidence to the user. Only after a specific Allow for that candidate, submit on the corresponding PR:
+
+```text
+/grace-maintainer merge repo=jlee-ax/codex-memory-agent pr=<number> head=<40hex> base=<40hex> method=squash
+```
+
+The merge path uniquely verifies the genuine bot PR creator, linked commit author/committer and the unedited App-authenticated creation receipt, single parent, original candidate tree+manifest, immutable file diff and all scope limits. The latest matching pull_request runs must have green successful install/lint/pytest/build steps across Python 3.12/3.13/3.14 and successful `test-validator` (which runs all controller regression tests); exact check job IDs, GitHub Actions integration 15368 and PR/head/base tuple are checked. No skip/neutral evidence. The main branch ruleset is pinned to the verified active rule ID 30397702 and update timestamp, with strict current-base checks, PR requirement (zero required GitHub reviews), no deletion/force-push and no bypass when visible. An unexpected rules/configuration change requires separate review and stops both lanes.
+
+The GitHub merge API atomically pins head, not base. Strict up-to-date required checks and a single parent on protected monotonic main prevent an intervening ordinary main update from being silently merged. This assumes the owner does not weaken native rules concurrently. The controller revalidates just before a single synchronous squash merge, reads back `merged_by`, result tree and parent, and revokes the token on all exits where its value was received. Each process has a 120-second cumulative API budget and an extra 20-second revocation window inside the larger workflow time limit. Cancellation, runner loss, or a lost token-mint response can still prevent revocation; short token expiry is the fallback. A transport or revocation error may leave an uncertain operation; the scheduler must inspect actual GitHub state and must not retry automatically. No claim of atomic revocation of an already submitted merge. Post-merge CI must be monitored separately.
+
+## Secret boundary
+
+The `issue_comment.created` workflow runs trusted default-branch code at its immutable event SHA. A read-only preflight job and another read-only preflight step in the environment job run before the only step that receives the encrypted App key. The final step repeats all gates before obtaining the key or minting a token. No candidate checkout, candidate code execution, untrusted expression expansion into shell, artifacts/cache inputs, external actions, or token printing in the privileged lane. The application key can mint tokens for all installed repositories; repository scoping limits each token, not a leaked application key. Keep controller/environment settings restricted and independently reviewed.
+
+## Verification
 
 ```sh
 node --test .github/scripts/grace-approval-gate.test.cjs
 ```
 
-## Future merge activation requires a separate approved change
+The required test job exercises both prior read-only and newly integrated live controller suites. Local end-to-end tests run real validators against synthetic GitHub GET data and an in-memory mock mutation interface: valid creation, valid SHA-bound merge, malformed/stale/edited/non-owner commands, wrong repository/path/mode/manifest/blob, changed base, repeated delivery, wrong bot identity, false/stale CI, changed protection, token scope/expiry, partial failures and revocation. The tests do not access real App keys or perform production mutations. A separate real hosted validation of the activated controller is still required: negative command first, then author a reviewed legitimate bot PR, confirm linked author/committer and CI, and obtain exact user approval before exercising the live merger. Existing independent PRs are not changed by activation.
 
-- Independently review and freeze the diff, review and test evidence for one exact PR/head/base/method; obtain explicit ChatGPT owner approval for that exact candidate. A GitHub comment alone cannot establish that ChatGPT approval happened. The trusted owner-facing controller must record it and only then issue a short-lived command.
-- Configure and verify an active main branch ruleset: require PR, strict current-base checks with authentic GitHub Actions check contexts, no force push or deletion, and no bypass for the app (or other actors). No rulesets or security settings are changed by this phase. The app's current read permissions do not reveal the bypass actor list, so the owner must separately verify it.
-- The REST PR merge API binds the expected head but does not atomically bind the base. Strict current-base checks plus the single-parent head constraint and monotonic protected main prevent a concurrent unrelated main update from slipping through. Re-reading alone is insufficient. Re-validate immediately before a one-shot synchronous operation; a conflict or uncertain response requires investigation and fresh approval, not retry/auto-merge.
-- The future privileged job must use the existing main-only environment, mint a short-lived installation token scoped to this one repository with minimum permissions, and immediately revoke it. It must never execute code from the PR, use PR-supplied artifacts/caches, expand untrusted input into commands, or expose credentials. An app-wide PEM can mint tokens for all installed repositories; scope each token and protect the controller itself.
-- One-shot PR merge only after exact approval, then read back merged status, actual app identity and resulting commit, and monitor post-merge CI. No direct main push, force push, auto-merge, merge queue, permission edits, or fabricated authorship. A changed candidate requires reapproval.
-
-No future merge implementation is included in this phase.
-
-Primary documentation: [issue_comment event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#issue_comment), [Actions secure use](https://docs.github.com/en/actions/reference/security/secure-use), [PR merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request), [rulesets](https://docs.github.com/en/rest/repos/rules).
+Primary references: [GitHub issue_comment event](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#issue_comment), [secure use](https://docs.github.com/en/actions/reference/security/secure-use), [Git commit API](https://docs.github.com/en/rest/git/commits#create-a-commit), [App installation tokens](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app), [merge API](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request), [rulesets](https://docs.github.com/en/rest/repos/rules).
