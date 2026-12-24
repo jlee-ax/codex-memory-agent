@@ -158,8 +158,8 @@ class TaxonomyMemory:
             reviewed=counts["total"] - counts["needs_review"],
             review_pending=counts["needs_review"],
             k=self.db.execute(
-                "SELECT count(*) FROM categories c WHERE active=1 AND EXISTS "
-                "(SELECT 1 FROM items i WHERE i.category_id=c.category_id)"
+                "SELECT count(DISTINCT c.category_id) FROM items i "
+                "JOIN categories c ON c.category_id=i.category_id WHERE c.active=1"
             ).fetchone()[0],
         )
         return counts
