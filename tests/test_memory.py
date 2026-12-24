@@ -500,6 +500,161 @@ def test_second_connection_rejects_an_obsolete_taxonomy_revision(tmp_path: Path)
         assert [change["kind"] for change in writer.exports()["changes"]] == ["create"]
 
 
+
+def test_snapshot_keeps_one_wal_view_across_connections(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "atomic-snapshot.sqlite"
+    with TaxonomyMemory(path) as writer, TaxonomyMemory(path) as reader:
+        writer.ingest(["one"])
+        reader.ingest(["one"])
+        assert reader.db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        before = reader.snapshot()
+        original_state = reader._state
+        changed = False
+
+        def interleave() -> Record:
+            nonlocal changed
+            state = original_state()
+            if not changed:
+                changed = True
+                edit(writer)
+                assign(writer, items=(1,))
+            return state
+
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "_state", interleave)
+            during = reader.snapshot()
+        assert changed
+        assert during == before
+        assert not reader.db.in_transaction
+        assert reader.snapshot() == writer.snapshot()
+        assert reader.snapshot()["revision"] == 1
+        assert reader.snapshot()["pending"] == 0
+
+
+def test_page_total_and_rows_share_one_wal_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "atomic-page.sqlite"
+    with TaxonomyMemory(path) as writer, TaxonomyMemory(path) as reader:
+        writer.ingest(["one"])
+        edit(writer)
+        reader.ingest(["one"])
+        original_rows = reader._rows
+        changed = False
+
+        def interleave(sql: str, params: tuple = ()) -> list[Record]:
+            nonlocal changed
+            if "LIMIT ? OFFSET ?" in sql and not changed:
+                changed = True
+                assign(writer, items=(1,))
+            return original_rows(sql, params)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "_rows", interleave)
+            page = reader.call_tool("next_items", {"queue": "work", "limit": 1})
+        assert changed
+        assert page["total"] == 1
+        assert [row["raw_text"] for row in page["rows"]] == ["one"]
+        assert page["next_offset"] is None
+        assert not reader.db.in_transaction
+        fresh = reader.call_tool("next_items", {"queue": "work"})
+        assert (fresh["total"], fresh["rows"], fresh["next_offset"]) == (0, [], None)
+
+
+def test_exports_keep_one_wal_view_across_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "atomic-export.sqlite"
+    with TaxonomyMemory(path) as writer, TaxonomyMemory(path) as reader:
+        writer.ingest(["one"])
+        reader.ingest(["one"])
+        before = reader.exports()
+        original_rows = reader._rows
+        changed = False
+
+        def interleave(sql: str, params: tuple = ()) -> list[Record]:
+            nonlocal changed
+            rows = original_rows(sql, params)
+            if sql == "SELECT * FROM categories" and not changed:
+                changed = True
+                edit(writer)
+                assign(writer, items=(1,))
+            return rows
+
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "_rows", interleave)
+            during = reader.exports()
+        assert changed
+        assert during == before
+        assert not reader.db.in_transaction
+        assert reader.exports() == writer.exports()
+        assert reader.exports()["categories"]
+
+
+def test_exports_and_status_share_one_wal_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "atomic-export-status.sqlite"
+    with TaxonomyMemory(path) as writer, TaxonomyMemory(path) as reader:
+        writer.ingest(["one"])
+        reader.ingest(["one"])
+        before = reader.exports_with_snapshot()
+        original_exports = reader.exports
+        changed = False
+
+        def interleave() -> Record:
+            nonlocal changed
+            exports = original_exports()
+            if not changed:
+                changed = True
+                edit(writer)
+                assign(writer, items=(1,))
+            return exports
+
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "exports", interleave)
+            during = reader.exports_with_snapshot()
+        assert changed
+        assert during == before
+        assert not reader.db.in_transaction
+        assert reader.exports_with_snapshot() == writer.exports_with_snapshot()
+
+
+def test_read_failure_releases_only_its_own_transaction(
+    memory: TaxonomyMemory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original_rows = memory._rows
+
+    def fail_after_state(sql: str, params: tuple = ()) -> list[Record]:
+        if sql != "SELECT * FROM state":
+            raise RuntimeError("synthetic read failure")
+        return original_rows(sql, params)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(memory, "_rows", fail_after_state)
+        with pytest.raises(RuntimeError, match="synthetic read failure"):
+            memory.snapshot()
+    assert not memory.db.in_transaction
+    before = memory.snapshot()
+    # A read nested in the review/write transaction must not commit or roll it back.
+    with pytest.raises(RuntimeError, match="rollback outer"):
+        with memory.db:
+            memory.db.execute("BEGIN IMMEDIATE")
+            memory.db.execute("UPDATE state SET stage='final_review'")
+            assert memory.snapshot()["stage"] == "final_review"
+            assert memory.db.in_transaction
+            with monkeypatch.context() as patch:
+                patch.setattr(memory, "_rows", fail_after_state)
+                with pytest.raises(RuntimeError, match="synthetic read failure"):
+                    memory.snapshot()
+            assert memory.db.in_transaction
+            assert memory.snapshot()["stage"] == "final_review"
+            raise RuntimeError("rollback outer")
+    assert not memory.db.in_transaction
+    assert memory.snapshot() == before
+
 def test_failed_edit_leaves_category_search_consistent(memory: TaxonomyMemory) -> None:
     # Given a searchable current category.
     edit(memory, names=("original",))
