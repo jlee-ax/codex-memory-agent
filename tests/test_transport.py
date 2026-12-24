@@ -4,6 +4,7 @@ import sys
 import threading
 import unittest
 from typing import Final
+from unittest.mock import patch
 
 from codex_memory_agent.transport import (
     JSON,
@@ -43,7 +44,21 @@ for raw in sys.stdin:
     elif method=='account/read': result={'account':{'type':'apiKey' if mode=='api_key' else 'chatgpt'}}
     elif method=='thread/start':
         assert p['ephemeral'] and p['sandbox']=='read-only' and p['approvalPolicy']=='never'
+        if mode=='thread_start_rejected':
+            print(json.dumps({'id':m['id'],'error':{'code':-32602,'message':'rejected'}}),flush=True)
+            continue
         count+=1;tid='thread'+str(count);loaded.add(tid);result={'thread':{'id':tid}}
+        if mode=='lost_thread_start': continue
+        if mode=='malformed_thread_start': result={'thread':{'id':None}}
+        malformed_errors={
+            'invalid_rpc_code': {'error': {'code': True, 'message': 'not a rejection'}},
+            'missing_rpc_message': {'error': {'code': -32602}},
+            'conflicting_rpc_result': {'error': {'code': -32602, 'message': 'rejected'},
+                                       'result': result},
+        }
+        if mode in malformed_errors:
+            print(json.dumps({'id':m['id'],**malformed_errors[mode]}),flush=True)
+            continue
     elif method=='turn/start':
         if mode=='eof': sys.exit(0)
         result={'turn':{'id':'turn'}}
@@ -122,6 +137,74 @@ class TransportTests(unittest.TestCase):
         with self.connect("eof") as connection, self.assertRaisesRegex(CodexError, "exited"):
             # When pending RPC loses its server, then it wakes with explicit EOF.
             connection.run_turn("test", TOOLS, lambda *_: {}, timeout=3)
+
+    def test_lost_thread_start_response_retires_connection(self) -> None:
+        # The App Server allocated a thread, but its ID never reached the client.
+        with self.connect("lost_thread_start") as connection:
+            with self.assertRaisesRegex(TimeoutError, "thread/start timed out"):
+                connection.run_turn("test", TOOLS, lambda *_: {}, timeout=0.25)
+            if connection._process.poll() is None:
+                self.fail(
+                    f"Unidentifiable thread remains live: {connection.request('lifecycle', {}, 1)}"
+                )
+            self.assertFalse(connection._turn_lock.locked())
+            with self.assertRaises(CodexError):
+                connection.request("echo", {}, 1)
+
+    def test_malformed_thread_start_response_retires_connection(self) -> None:
+        # Allocation succeeded, but an invalid ID makes its cleanup impossible.
+        with self.connect("malformed_thread_start") as connection:
+            with self.assertRaisesRegex(CodexError, "Missing protocol identifier"):
+                connection.run_turn("test", TOOLS, lambda *_: {}, timeout=3)
+            self.assertIsNotNone(connection._process.poll())
+            self.assertFalse(connection._turn_lock.locked())
+
+    def test_malformed_thread_start_error_retires_connection(self) -> None:
+        # The server allocated a thread but sent an invalid error envelope, not
+        # a well-formed, explicit JSON-RPC rejection of the allocation.
+        for mode in ("invalid_rpc_code", "missing_rpc_message", "conflicting_rpc_result"):
+            with self.subTest(mode=mode), self.connect(mode) as connection:
+                with self.assertRaises(CodexError) as caught:
+                    connection.run_turn("test", TOOLS, lambda *_: {}, timeout=3)
+                if connection._process.poll() is None:
+                    self.fail(
+                        f"Unidentifiable thread remains live: "
+                        f"{connection.request('lifecycle', {}, 1)}"
+                    )
+                self.assertNotIsInstance(caught.exception, CodexRPCError)
+                self.assertFalse(connection._turn_lock.locked())
+
+    def test_rejected_thread_start_does_not_retire_connection(self) -> None:
+        # An explicit JSON-RPC rejection is not an uncertain allocation outcome.
+        with self.connect("thread_start_rejected") as connection:
+            with self.assertRaises(CodexRPCError):
+                connection.run_turn("test", TOOLS, lambda *_: {}, timeout=3)
+            self.assertEqual(
+                connection.request("lifecycle", {}, 1), {"loaded": [], "interrupted": []}
+            )
+            self.assertFalse(connection._turn_lock.locked())
+
+    def test_cancel_before_thread_start_preserves_connection(self) -> None:
+        with self.connect() as connection:
+            cancel = threading.Event()
+            cancel.set()
+            with self.assertRaises(TurnCancelled):
+                connection.run_turn("test", TOOLS, lambda *_: {}, cancel_event=cancel)
+            self.assertEqual(
+                connection.request("lifecycle", {}, 1), {"loaded": [], "interrupted": []}
+            )
+            self.assertFalse(connection._turn_lock.locked())
+
+    def test_close_failure_does_not_leave_turn_lock_held(self) -> None:
+        # An EOF during turn/start requires connection teardown; inject a failure
+        # at that boundary while retaining a real subprocess and wire exchange.
+        with self.connect("eof") as connection:
+            with (
+                patch.object(connection, "close", side_effect=OSError("cleanup failed")),
+                self.assertRaisesRegex(OSError, "cleanup failed"),
+            ):
+                connection.run_turn("test", TOOLS, lambda *_: {}, timeout=3)
+            self.assertFalse(connection._turn_lock.locked())
 
     def test_eof_when_turn_active(self) -> None:
         # Given a child that exits after acknowledging turn/start.
