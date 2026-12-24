@@ -177,7 +177,16 @@ class CodexConnection:
             if isinstance(result, CodexError):
                 raise result
             if "error" in result:
-                raise CodexRPCError(method, _mapping(result["error"]).get("code"))
+                error = _mapping(result["error"])
+                code = error.get("code")
+                if (
+                    "result" in result
+                    or not isinstance(code, int)
+                    or isinstance(code, bool)
+                    or not isinstance(error.get("message"), str)
+                ):
+                    raise CodexError("Invalid JSON-RPC error response")
+                raise CodexRPCError(method, code)
             return _mapping(result.get("result"))
         finally:
             with self._state_lock:

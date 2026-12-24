@@ -50,6 +50,15 @@ for raw in sys.stdin:
         count+=1;tid='thread'+str(count);loaded.add(tid);result={'thread':{'id':tid}}
         if mode=='lost_thread_start': continue
         if mode=='malformed_thread_start': result={'thread':{'id':None}}
+        malformed_errors={
+            'invalid_rpc_code': {'error': {'code': True, 'message': 'not a rejection'}},
+            'missing_rpc_message': {'error': {'code': -32602}},
+            'conflicting_rpc_result': {'error': {'code': -32602, 'message': 'rejected'},
+                                       'result': result},
+        }
+        if mode in malformed_errors:
+            print(json.dumps({'id':m['id'],**malformed_errors[mode]}),flush=True)
+            continue
     elif method=='turn/start':
         if mode=='eof': sys.exit(0)
         result={'turn':{'id':'turn'}}
@@ -149,6 +158,21 @@ class TransportTests(unittest.TestCase):
                 connection.run_turn("test", TOOLS, lambda *_: {}, timeout=3)
             self.assertIsNotNone(connection._process.poll())
             self.assertFalse(connection._turn_lock.locked())
+
+    def test_malformed_thread_start_error_retires_connection(self) -> None:
+        # The server allocated a thread but sent an invalid error envelope, not
+        # a well-formed, explicit JSON-RPC rejection of the allocation.
+        for mode in ("invalid_rpc_code", "missing_rpc_message", "conflicting_rpc_result"):
+            with self.subTest(mode=mode), self.connect(mode) as connection:
+                with self.assertRaises(CodexError) as caught:
+                    connection.run_turn("test", TOOLS, lambda *_: {}, timeout=3)
+                if connection._process.poll() is None:
+                    self.fail(
+                        f"Unidentifiable thread remains live: "
+                        f"{connection.request('lifecycle', {}, 1)}"
+                    )
+                self.assertNotIsInstance(caught.exception, CodexRPCError)
+                self.assertFalse(connection._turn_lock.locked())
 
     def test_rejected_thread_start_does_not_retire_connection(self) -> None:
         # An explicit JSON-RPC rejection is not an uncertain allocation outcome.
