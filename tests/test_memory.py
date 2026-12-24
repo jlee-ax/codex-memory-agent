@@ -491,3 +491,83 @@ def test_failed_edit_leaves_category_search_consistent(memory: TaxonomyMemory) -
         },
     )
     assert (original["total"], replacement["total"]) == (1, 0)
+
+
+def test_page_budget_does_not_repeatedly_serialize_discarded_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    original_dumps = json.dumps
+    serialized_rows = 0
+
+    def count_serialized_rows(value: object, **kwargs: object) -> str:
+        nonlocal serialized_rows
+        if isinstance(value, dict) and "rows" in value:
+            serialized_rows += len(value["rows"])
+        return original_dumps(value, **kwargs)
+
+    # 200 moderate multilingual records exceed the serialized page budget.
+    texts = [f"{i:03d} " + "검토할 원문 " * 100 for i in range(200)]
+    with TaxonomyMemory(tmp_path / "budget-work.sqlite") as store:
+        store.ingest(texts)
+        with monkeypatch.context() as patch:
+            patch.setattr(json, "dumps", count_serialized_rows)
+            page = store.call_tool("next_items", {"queue": "all", "limit": 200})
+
+        assert len(page["rows"]) == 17
+        assert page["next_offset"] == 17
+        assert page["oversized"] is False
+        assert len(original_dumps(page, ensure_ascii=True)) <= 60_000
+        # Shrinking a page must not serialize almost the entire prefix 184 times.
+        assert serialized_rows <= 4 * 200
+
+
+@pytest.mark.parametrize("offset", [0, 1, 9, 10, 24, 30])
+@pytest.mark.parametrize("limit", [1, 7, 200])
+def test_page_budget_matches_exact_largest_prefix(tmp_path: Path, offset: int, limit: int) -> None:
+    import json
+
+    # Escapes, Unicode, decimal offset boundaries, and an oversized singleton.
+    texts = [f"{i:02d} " + ('한\\\"\n' * (20, 800, 2500, 12000)[i % 4]) for i in range(25)]
+    with TaxonomyMemory(tmp_path / "budget-equivalence.sqlite") as store:
+        store.ingest(texts)
+        expected = {
+            "total": 25,
+            "offset": offset,
+            "rows": [dict(row) for row in store.db.execute(
+                "SELECT * FROM items ORDER BY item_id LIMIT ? OFFSET ?", (limit, offset)
+            )],
+            "next_offset": None,
+            "oversized": False,
+        }
+        # The original public contract: largest bounded prefix, but never truncate
+        # one raw record even if that singleton exceeds the budget.
+        while True:
+            count = len(expected["rows"])
+            expected["next_offset"] = offset + count if offset + count < 25 else None
+            if len(json.dumps(expected, ensure_ascii=True)) <= 60_000:
+                break
+            if count <= 1:
+                expected["oversized"] = True
+                break
+            expected["rows"].pop()
+        actual = store.call_tool("next_items", {"queue": "all", "offset": offset, "limit": limit})
+        assert actual == expected
+
+
+def test_oversized_singleton_is_serialized_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from unittest.mock import Mock
+
+    with TaxonomyMemory(tmp_path / "singleton.sqlite") as store:
+        store.ingest(["x" * 70_000])
+        dumps = Mock(wraps=json.dumps)
+        with monkeypatch.context() as patch:
+            patch.setattr(json, "dumps", dumps)
+            page = store.call_tool("next_items", {"queue": "all"})
+        assert page["oversized"] is True
+        assert len(page["rows"]) == 1
+        assert dumps.call_count == 1
