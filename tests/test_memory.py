@@ -308,6 +308,47 @@ def test_k_counts_only_active_categories_with_members(memory: TaxonomyMemory) ->
     assert (result["k"], result["active_categories"]) == (1, 2)
 
 
+
+def test_snapshot_occupied_category_count_matches_legacy_across_taxonomy_changes(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "occupied.sqlite"
+    legacy = (
+        "SELECT count(*) FROM categories c WHERE active=1 AND EXISTS "
+        "(SELECT 1 FROM items i WHERE i.category_id=c.category_id)"
+    )
+    with TaxonomyMemory(path) as store:
+        assert store.snapshot()["k"] == 0
+        store.ingest(["a", "b", "c", "d", "e"])
+
+        def check(k: int, active: int, pending: int) -> None:
+            snapshot = store.snapshot()
+            assert (snapshot["k"], snapshot["active_categories"], snapshot["pending"]) == (
+                k, active, pending,
+            )
+            assert snapshot["k"] == store.db.execute(legacy).fetchone()[0]
+
+        check(0, 0, 5)
+        edit(store, names=("A",))
+        edit(store, names=("B",))
+        edit(store, names=("unused",))
+        check(0, 3, 5)
+        assign(store, items=(1, 2), category_id=1)
+        assign(store, items=(3,), category_id=2)
+        check(2, 3, 2)
+        # Stale memberships still count when their category remains active.
+        edit(store, "revise", (2,), (1,), ("B revised",))
+        check(2, 3, 2)
+        # Retired categories retain stale assignments, but do not count toward k.
+        edit(store, "split", (1,), (1,), ("left", "right"))
+        check(1, 4, 2)
+        assign(store, items=(1, 2), category_id=4)
+        check(2, 4, 2)
+        before = store.snapshot()
+    with TaxonomyMemory(path) as resumed:
+        assert resumed.snapshot() == before
+        assert resumed.snapshot()["k"] == resumed.db.execute(legacy).fetchone()[0]
+
 def test_taxonomy_edit_preserves_audit_history_but_invalidates_review(
     memory: TaxonomyMemory,
 ) -> None:
