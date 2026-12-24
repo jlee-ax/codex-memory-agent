@@ -292,7 +292,7 @@ for (const [name, overrides] of [
 
 // Live merge preflight uses the original validator contract plus strict
 // bot attribution, path allowlist, authentic CI and pinned branch rules.
-const { validateMerge, validateMainRules, constants: M } = require('./grace-merge-gate.cjs');
+const { validateMerge, validateMainRules, checkCommitAttribution, constants: M } = require('./grace-merge-gate.cjs');
 const MERGE_BODY = BODY.replace('validate', 'merge');
 const { createHash } = require('node:crypto');
 const BASE_TREE = 'd'.repeat(40), CANDIDATE_TREE = 'e'.repeat(40);
@@ -363,7 +363,7 @@ function liveFixture() {
   f.creationComments = [f.creationReceipt, f.comment];
   f.pr.comments = f.creationComments.length;
   f.commitAuthor = { sha: H, author: { ...M.BOT, type: 'Bot' }, committer: { ...M.BOT, type: 'Bot' },
-    commit: { tree: { sha: CANDIDATE_TREE } } };
+    commit: { tree: { sha: CANDIDATE_TREE }, verification: { verified: true, reason: 'valid' } } };
   const rules = [{ type: 'deletion' }, { type: 'non_fast_forward' },
     { type: 'pull_request', parameters: structuredClone(M.PULL_PARAMETERS) },
     { type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true,
@@ -445,7 +445,14 @@ for (const [name, mutate, code] of [
   ['human commit author', f => f.commitAuthor.author.id = C.OWNER_ID, 'COMMIT_NOT_BOT_AUTHORED'],
   ['no linked commit author', f => f.commitAuthor.author = null, 'COMMIT_NOT_BOT_AUTHORED'],
   ['commit SHA mismatch', f => f.commitAuthor.sha = X, 'COMMIT_NOT_BOT_AUTHORED'],
-  ['human commit committer', f => f.commitAuthor.committer.id = C.OWNER_ID, 'COMMIT_NOT_BOT_AUTHORED'],
+  ['human commit committer', f => f.commitAuthor.committer.id = C.OWNER_ID, 'COMMIT_SIGNER_NOT_TRUSTED'],
+  ['wrong signing web-flow ID', f => f.commitAuthor.committer = { id: 19864448, login:'web-flow', type:'User' }, 'COMMIT_SIGNER_NOT_TRUSTED'],
+  ['wrong signing web-flow login', f => f.commitAuthor.committer = { id: 19864447, login:'other', type:'User' }, 'COMMIT_SIGNER_NOT_TRUSTED'],
+  ['wrong signing web-flow type', f => f.commitAuthor.committer = { id: 19864447, login:'web-flow', type:'Bot' }, 'COMMIT_SIGNER_NOT_TRUSTED'],
+  ['unverified commit', f => f.commitAuthor.commit.verification.verified = false, 'COMMIT_SIGNATURE_NOT_VALID'],
+  ['missing signature metadata', f => delete f.commitAuthor.commit.verification, 'COMMIT_SIGNATURE_NOT_VALID'],
+  ['invalid signature reason', f => f.commitAuthor.commit.verification.reason = 'unsigned', 'COMMIT_SIGNATURE_NOT_VALID'],
+  ['missing author type', f => delete f.commitAuthor.author.type, 'COMMIT_NOT_BOT_AUTHORED'],
   ['bot type mismatch', f => f.commitAuthor.author.type = 'User', 'COMMIT_NOT_BOT_AUTHORED'],
   ['PR mergeability unknown', f => f.pr.mergeable = null, 'PR_MERGEABLE_NOT_CLEAN'],
   ['PR not clean', f => f.pr.mergeable_state = 'blocked', 'PR_MERGEABLE_NOT_CLEAN'],
@@ -522,6 +529,18 @@ for (const [name, mutate, code] of [
     await assert.rejects(runMerge(f), { message: code });
   });
 }
+test('verified web-flow committer with exact authenticated bot author passes merge preflight', async () => {
+  const f = liveFixture();
+  f.commitAuthor.committer = { id: 19864447, login: 'web-flow', type: 'User' };
+  assert.doesNotThrow(() => checkCommitAttribution(f.commitAuthor));
+  const receipt = await runMerge(f);
+  assert.equal(receipt.result, NOT_MERGED);
+  assert.equal(receipt.head, H);
+});
+test('verified bot committer passes shared attribution check', () => {
+  const f = liveFixture();
+  assert.doesNotThrow(() => checkCommitAttribution(f.commitAuthor));
+});
 test('merge preflight accepts absent bypass fields only with exact pinned rules and timestamp', async () => {
   const f = liveFixture();
   delete f.ruleset.bypass_actors;

@@ -8,6 +8,7 @@ const {execute,makeRequest,jwtForApp,constants:C}=require('./grace-live-runner.c
 const {fixture:candidateFixture}=require('./grace-candidate-gate.test.cjs');
 const {liveFixture:mergeFixture}=require('./grace-approval-gate.test.cjs');
 const BOT={id:C.BOT_ID,login:C.BOT_LOGIN,type:'Bot'};
+const WEB_SIGNER={id:19864447,login:'web-flow',type:'User'};
 const SHA='e'.repeat(40), MERGED='9'.repeat(40);
 const TOKEN='fixture-app-token';
 
@@ -21,7 +22,7 @@ function scenario(mode, overrides={}) {
   const head=mode==='create'?SHA:f.pr.head.sha;
   const branch=mode==='create'?'grace/candidate-'+'d'.repeat(32):f.pr.head.ref;
   const calls=[];
-  let keyReads=0,mints=0,prBody,creationComment;
+  let keyReads=0,mints=0,prBody,creationComment,refSha=base;
   const get=path=>mode==='create'&&(path.includes('/rulesets/')||path.includes('/rules/branches/'))
     ?rules.get(path):f.get(path);
   const metadata={token:TOKEN,permissions:{...C.PERMISSIONS,metadata:'read'},expires_at:new Date(now()+3600000).toISOString()};
@@ -37,21 +38,27 @@ function scenario(mode, overrides={}) {
     if(method==='GET'&&path==='/installation/repositories?per_page=100')
       return ok(200,{total_count:1,repositories:[{id:C.REPO_ID,full_name:C.REPO}]});
     if(mode==='create'){
-      if(method==='POST'&&path===C.ROOT+'/git/commits'){
-        assert.deepEqual(body,{message:title,tree,parents:[base]});
-        return ok(201,{sha:head});
+      if(method==='POST'&&path===C.GRAPHQL){
+        assert.equal(body.query,C.CREATE_COMMIT);
+        assert.deepEqual(body.variables.input,{branch:{repositoryNameWithOwner:C.REPO,branchName:branch},
+          expectedHeadOid:base,clientMutationId:branch.slice(16),
+          message:{headline:title},fileChanges:{additions:[{path:'tests/test_new.py',contents:Buffer.from('test\n').toString('base64')}]}});
+        assert.equal(refSha,base);refSha=head;
+        return ok(200,{data:{createCommitOnBranch:{clientMutationId:branch.slice(16),
+          commit:{oid:head,signature:{isValid:true,state:'VALID',wasSignedByGitHub:true}},
+          ref:{name:branch,target:{oid:head}}}}});
       }
       if(method==='GET'&&path===C.ROOT+'/git/commits/'+head)
         return ok(200,{sha:head,tree:{sha:tree},parents:[{sha:base}]});
       if(method==='GET'&&path===C.ROOT+'/commits/'+head)
-        return ok(200,{sha:head,author:BOT,committer:BOT});
+        return ok(200,{sha:head,author:BOT,committer:WEB_SIGNER,commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'}}});
       if(method==='POST'&&path===C.ROOT+'/git/refs'){
-        assert.deepEqual(body,{ref:'refs/heads/'+branch,sha:head});
+        assert.deepEqual(body,{ref:'refs/heads/'+branch,sha:base});
         f.routes['/git/matching-refs/heads/'+branch]=[{ref:body.ref}];
-        return ok(201,{ref:body.ref,object:{sha:head}});
+        return ok(201,{ref:body.ref,object:{sha:base}});
       }
       if(method==='GET'&&path===C.ROOT+'/git/ref/heads/'+branch)
-        return ok(200,{ref:'refs/heads/'+branch,object:{sha:head}});
+        return ok(200,{ref:'refs/heads/'+branch,object:{sha:refSha}});
       if(method==='POST'&&path===C.ROOT+'/pulls'){
         assert.equal(body.head,branch);assert.equal(body.base,'main');assert.equal(body.draft,true);prBody=body.body;
         f.routes['/pulls?state=all&head='+encodeURIComponent('jlee-ax:'+branch)+'&per_page=100']=[{number:10}];
@@ -88,7 +95,7 @@ test('E2E local: real candidate gates + mock App writes produce one bot PR; seco
   const s=scenario('create');
   const result=await s.invoke();
   assert.equal(result.result,'BOT_PR_CREATED');
-  assert.deepEqual(mutations(s).map(c=>c.path),[C.ROOT+'/git/commits',C.ROOT+'/git/refs',C.ROOT+'/pulls',C.ROOT+'/issues/10/comments']);
+  assert.deepEqual(mutations(s).map(c=>c.path),[C.ROOT+'/git/refs',C.GRAPHQL,C.ROOT+'/pulls',C.ROOT+'/issues/10/comments']);
   assert.deepEqual(s.counts(),{keyReads:1,mints:1});assert.equal(revoked(s),1);
   await assert.rejects(s.invoke(),{message:'BRANCH_ALREADY_EXISTS_OR_COLLIDES'});
   assert.deepEqual(s.counts(),{keyReads:1,mints:1});assert.equal(mutations(s).length,4);
@@ -130,22 +137,22 @@ test('late candidate comment edit after mint prevents every write and revokes',a
   const s=scenario('create',{onMint:f=>f.routes['/issues/comments/20'].body+='changed'});
   await assert.rejects(s.invoke());assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);
 });
-test('wrong bot commit identity leaves no branch or PR and revokes',async()=>{
-  const s=scenario('create',{request:({method,path,head})=>method==='GET'&&path.endsWith('/commits/'+head)&&!path.includes('/git/')?
-    {status:200,data:{sha:head,author:{id:12,login:'not-bot'},committer:BOT}}:undefined});
-  await assert.rejects(s.invoke(),{message:'LIVE_COMMIT_IDENTITY_OR_TREE_INVALID'});
-  assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+test('wrong bot commit identity leaves nonce branch only, no PR, and revokes',async()=>{
+  const s=scenario('create',{request:({method,path,head,tree})=>method==='GET'&&path.endsWith('/commits/'+head)&&!path.includes('/git/')?
+    {status:200,data:{sha:head,author:{id:12,login:'not-bot'},committer:WEB_SIGNER,commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'}}}}:undefined});
+  await assert.rejects(s.invoke(),{message:'COMMIT_NOT_BOT_AUTHORED'});
+  assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
 });
-test('base moves after commit creation; leave unreferenced object and stop',async()=>{
+test('base moves after commit creation; leave nonce branch and stop',async()=>{
   const s=scenario('create',{request:({method,path,f})=>{
-    if(method==='POST'&&path.endsWith('/git/commits'))f.routes['/branches/main'].commit.sha='f'.repeat(40);
+    if(method==='POST'&&path===C.GRAPHQL)f.routes['/branches/main'].commit.sha='f'.repeat(40);
   }});
-  await assert.rejects(s.invoke());assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  await assert.rejects(s.invoke());assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
 });
 test('ref already exists at write (race); no update, retry, or PR',async()=>{
   const s=scenario('create',{request:({method,path})=>method==='POST'&&path.endsWith('/git/refs')?{status:422,data:null}:undefined});
   await assert.rejects(s.invoke(),{message:'LIVE_API_POST_HTTP_422'});
-  assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
+  assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
 });
 test('PR creation denied after ref; no cleanup or retry; revoke',async()=>{
   const s=scenario('create',{request:({method,path})=>method==='POST'&&path.endsWith('/pulls')?{status:403,data:null}:undefined});
@@ -202,6 +209,62 @@ test('transport deadline blocks ordinary calls but reserves a revocation window'
   clock+=20000;
   await assert.rejects(request(TOKEN,'DELETE',C.REVOKE_PATH),{message:'LIVE_API_TIME_BUDGET_EXCEEDED'});
   assert.equal(calls,1);
+});
+
+test('GraphQL expected head CAS refusal leaves nonce branch, no PR, revokes once',async()=>{
+  const s=scenario('create',{request:({method,path})=>method==='POST'&&path===C.GRAPHQL?
+    {status:200,data:{errors:[{type:'CONFLICT'}]}}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_GRAPHQL_COMMIT_NOT_CONFIRMED'});
+  assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
+});
+for(const [name,mutate,code] of [
+  ['wrong GraphQL nonce',r=>r.clientMutationId='wrong','LIVE_GRAPHQL_REF_RESULT_INVALID'],
+  ['wrong returned ref',r=>r.ref.name='main','LIVE_GRAPHQL_REF_RESULT_INVALID'],
+  ['wrong returned ref head',r=>r.ref.target.oid='f'.repeat(40),'LIVE_GRAPHQL_REF_RESULT_INVALID'],
+  ['missing signing proof',r=>r.commit.signature=null,'LIVE_GRAPHQL_SIGNATURE_INVALID'],
+  ['invalid signing proof',r=>r.commit.signature.isValid=false,'LIVE_GRAPHQL_SIGNATURE_INVALID'],
+  ['not GitHub-signed',r=>r.commit.signature.wasSignedByGitHub=false,'LIVE_GRAPHQL_SIGNATURE_INVALID'],
+]){
+  test('GraphQL commit rejects '+name+' and never opens PR',async()=>{
+    const s=scenario('create',{request:({method,path,head,branch})=>{
+      if(method!=='POST'||path!==C.GRAPHQL)return;
+      const r={clientMutationId:branch.slice(16),commit:{oid:head,signature:{isValid:true,state:'VALID',wasSignedByGitHub:true}},ref:{name:branch,target:{oid:head}}};
+      mutate(r);return {status:200,data:{data:{createCommitOnBranch:r}}};
+    }});
+    await assert.rejects(s.invoke(),{message:code});assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
+  });
+}
+test('signed GraphQL commit with wrong actual tree stops before PR',async()=>{
+  const s=scenario('create',{request:({method,path,head,base})=>method==='GET'&&path.endsWith('/git/commits/'+head)?
+    {status:200,data:{sha:head,tree:{sha:'f'.repeat(40)},parents:[{sha:base}]}}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_COMMIT_TREE_INVALID'});assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
+});
+test('changed main after nonce branch creation stops before GraphQL mutation',async()=>{
+  const s=scenario('create',{request:({method,path,f})=>{if(method==='POST'&&path.endsWith('/git/refs'))f.routes['/branches/main'].commit.sha='f'.repeat(40)}});
+  await assert.rejects(s.invoke());assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+test('transport permits only fixed GraphQL mutation, bounded exact repo nonce branch and additions',async()=>{
+  const valid={query:C.CREATE_COMMIT,variables:{input:{branch:{repositoryNameWithOwner:C.REPO,branchName:'grace/candidate-'+'d'.repeat(32)},expectedHeadOid:SHA,clientMutationId:'d'.repeat(32),message:{headline:'Fix behavior'},fileChanges:{additions:[{path:'tests/test_new.py',contents:'dGVzdAo='}]}}}};
+  let network=0;
+  const request=makeRequest(async(url,opts)=>{network++;assert.equal(url,'https://api.github.com/graphql');assert.deepEqual(JSON.parse(opts.body),valid);return {status:200,ok:true,json:async()=>({data:{}})}});
+  for(const edit of [
+    x=>x.query='mutation { deleteRef }',
+    x=>x.variables.input.branch.repositoryNameWithOwner='other/repo',
+    x=>x.variables.input.branch.branchName='main',
+    x=>x.variables.input.expectedHeadOid='short',
+    x=>x.variables.input.clientMutationId='f'.repeat(32),
+    x=>x.variables.input.message.body='extra',
+    x=>x.variables.input.fileChanges.deletions=[{path:'tests/test_new.py'}],
+    x=>x.variables.input.fileChanges.additions[0].path='.github/workflows/evil.yml',
+    x=>x.variables.input.fileChanges.additions[0].contents='dGVzdAo',
+    x=>x.variables.input.fileChanges.additions.push({...x.variables.input.fileChanges.additions[0]})
+  ]){
+    const bad=structuredClone(valid);edit(bad);await assert.rejects(request(TOKEN,'POST',C.GRAPHQL,bad));
+  }
+  assert.equal(network,0);
+  await assert.rejects(request(TOKEN,'POST',C.ROOT+'/git/commits',{}));
+  assert.equal(network,0);
+  await request(TOKEN,'POST',C.GRAPHQL,valid);assert.equal(network,1);
 });
 test('JWT signature and bounded lifetime with synthetic in-memory key only',()=>{
   const {privateKey,publicKey}=crypto.generateKeyPairSync('rsa',{modulusLength:2048});
