@@ -132,7 +132,13 @@ class TaxonomyMemory:
         require(all(isinstance(text, str) for text in raw), "All raw values must be strings")
         unique = sorted(set(raw))
         fingerprint = hashlib.sha256(json.dumps(unique, ensure_ascii=False).encode()).hexdigest()
+        # This write scope owns its transaction. Reject before entering the
+        # connection context, which could otherwise roll back caller work.
+        require(not self.db.in_transaction, "Cannot ingest inside an existing SQLite transaction")
         with self.db:
+            # Claim the writer slot before reading the fingerprint. The SQLite
+            # connection context alone starts a transaction only on a write.
+            self.db.execute("BEGIN IMMEDIATE")
             old = self._state()["fingerprint"]
             require(
                 old is None or old == fingerprint,
