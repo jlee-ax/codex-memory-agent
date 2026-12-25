@@ -76,6 +76,141 @@ def test_raw_text_and_dataset_fingerprint_survive_resume(tmp_path: Path) -> None
     assert [(r["item_id"], r["raw_text"]) for r in rows] == [(1, " raw "), (2, "raw")]
 
 
+
+@pytest.mark.parametrize(
+    ("winner", "competing"),
+    [
+        (["alpha", "beta"], ["beta", "alpha", "alpha"]),
+        (["alpha"], ["beta"]),
+        (["alpha", "beta"], ["beta", "gamma"]),
+        ([], ["alpha"]),
+        (["alpha"], []),
+        ([], []),
+    ],
+)
+def test_concurrent_first_ingest_is_idempotent_or_rejects_other_dataset(
+    tmp_path: Path, winner: list[str], competing: list[str]
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    path = tmp_path / "concurrent-first-ingest.sqlite"
+    with TaxonomyMemory(path) as first, TaxonomyMemory(path) as second:
+        assert first.db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert first.snapshot()["fingerprint"] is None
+        writer_ready = Event()
+        contender_reached_write_gate = Event()
+        coordination_failed = Event()
+
+        def hold_first_before_fingerprint_write(statement: str) -> None:
+            if statement.startswith("UPDATE state SET fingerprint="):
+                writer_ready.set()
+                if not contender_reached_write_gate.wait(5):
+                    coordination_failed.set()
+
+        def observe_contender_gate(statement: str) -> None:
+            # The repaired path waits before reading the fingerprint. On the
+            # old path the contender has already read the uncommitted winner's
+            # obsolete state and is about to insert, so this also releases it.
+            if statement == "BEGIN IMMEDIATE" or statement.startswith(
+                ("INSERT INTO items(raw_text)", "INSERT INTO item_search")
+            ):
+                contender_reached_write_gate.set()
+
+        first.db.set_trace_callback(hold_first_before_fingerprint_write)
+        second.db.set_trace_callback(observe_contender_gate)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            winning_job = workers.submit(first.ingest, winner)
+            try:
+                assert writer_ready.wait(5), "first connection never acquired its transaction"
+                competing_job = workers.submit(second.ingest, competing)
+                winning_status = winning_job.result(timeout=10)
+                if set(winner) == set(competing):
+                    assert competing_job.result(timeout=10) == winning_status
+                else:
+                    with pytest.raises(MemoryConflict, match="Dataset fingerprint mismatch"):
+                        competing_job.result(timeout=10)
+            finally:
+                contender_reached_write_gate.set()
+        first.db.set_trace_callback(None)
+        second.db.set_trace_callback(None)
+        assert not coordination_failed.is_set()
+        assert not first.db.in_transaction and not second.db.in_transaction
+        expected = sorted(set(winner))
+        state = second.snapshot()
+        assert state == winning_status
+        assert [row["raw_text"] for row in second.exports()["assignments"]] == expected
+        assert [tuple(row) for row in second.db.execute(
+            "SELECT rowid,raw_text FROM item_search ORDER BY rowid"
+        )] == list(enumerate(expected, 1))
+        # Both already-open connections can resume the winning fingerprint.
+        assert first.ingest(winner) == second.ingest(winner) == state
+
+
+def test_interrupted_first_ingest_rolls_back_items_fts_and_fingerprint(tmp_path: Path) -> None:
+    import sqlite3
+
+    path = tmp_path / "interrupted-first-ingest.sqlite"
+    with TaxonomyMemory(path) as store:
+        armed = False
+        interrupted = False
+
+        def arm_after_items_and_fts(statement: str) -> None:
+            nonlocal armed
+            if statement.startswith("UPDATE state SET fingerprint="):
+                armed = True
+
+        def interrupt_fingerprint_write() -> int:
+            nonlocal armed, interrupted
+            if armed:
+                armed, interrupted = False, True
+                return 1  # Real SQLite interruption of the final write.
+            return 0
+
+        store.db.set_trace_callback(arm_after_items_and_fts)
+        store.db.set_progress_handler(interrupt_fingerprint_write, 1)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="interrupted"):
+                store.ingest(["alpha", "beta"])
+        finally:
+            store.db.set_progress_handler(None, 0)
+            store.db.set_trace_callback(None)
+        assert interrupted
+        assert not store.db.in_transaction
+        assert store.snapshot()["fingerprint"] is None
+        assert store.exports()["assignments"] == []
+        assert store.db.execute("SELECT count(*) FROM item_search").fetchone()[0] == 0
+        # A second connection can claim the untouched dataset immediately.
+        with TaxonomyMemory(path) as retry:
+            claimed = retry.ingest(["gamma"])
+            assert store.ingest(["gamma"]) == claimed
+            assert [row["raw_text"] for row in store.exports()["assignments"]] == ["gamma"]
+
+
+def test_first_ingest_respects_busy_timeout_and_reuses_connection(tmp_path: Path) -> None:
+    import sqlite3
+    import time
+
+    path = tmp_path / "first-ingest-busy.sqlite"
+    with TaxonomyMemory(path) as writer, TaxonomyMemory(path) as contender:
+        contender.db.execute("PRAGMA busy_timeout=50")
+        writer.db.execute("BEGIN IMMEDIATE")
+        try:
+            started = time.monotonic()
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                contender.ingest(["alpha"])
+            assert time.monotonic() - started < 3
+            assert not contender.db.in_transaction
+            assert writer.db.in_transaction
+        finally:
+            writer.db.rollback()
+        assert contender.snapshot()["fingerprint"] is None
+        expected = contender.ingest(["alpha"])
+        assert writer.ingest(["alpha"]) == expected
+    with TaxonomyMemory(path) as reopened:
+        assert reopened.ingest(["alpha"]) == expected
+
+
 def test_resume_rejects_changed_dataset(memory: TaxonomyMemory) -> None:
     # Given a populated memory.
     before = memory.exports()

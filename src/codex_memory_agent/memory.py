@@ -133,6 +133,9 @@ class TaxonomyMemory:
         unique = sorted(set(raw))
         fingerprint = hashlib.sha256(json.dumps(unique, ensure_ascii=False).encode()).hexdigest()
         with self.db:
+            # Claim the writer slot before reading the fingerprint. The SQLite
+            # connection context alone starts a transaction only on a write.
+            self.db.execute("BEGIN IMMEDIATE")
             old = self._state()["fingerprint"]
             require(
                 old is None or old == fingerprint,
