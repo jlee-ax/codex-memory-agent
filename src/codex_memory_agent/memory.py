@@ -372,6 +372,13 @@ class TaxonomyMemory:
     def call_tool(self, name: str, arguments: Record) -> Record:
         """Dispatch JSON tool requests; invalid writes raise and roll back entirely."""
         require(isinstance(arguments, dict), "arguments must be an object")
+        if name in ("edit_categories", "assign_items", "review_control"):
+            # Reject before any SQL: a SELECT can pin the caller's deferred
+            # WAL snapshot, and entering the connection context could roll it back.
+            require(
+                not self.db.in_transaction,
+                "Cannot modify memory inside an existing SQLite transaction",
+            )
         require(self._state()["fingerprint"] is not None, "Call ingest first")
         match name:  # Untrusted external tool names are open strings.
             case "memory_status":
