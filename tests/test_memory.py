@@ -949,3 +949,167 @@ def test_oversized_singleton_is_serialized_only_once(
         assert page["oversized"] is True
         assert len(page["rows"]) == 1
         assert dumps.call_count == 1
+
+
+@pytest.mark.parametrize("tool", ["edit_categories", "assign_items", "review_control"])
+@pytest.mark.parametrize("outer", ["read", "write_commit", "write_rollback"])
+def test_tool_write_rejects_caller_transaction_without_ending_it(
+    tmp_path: Path, tool: str, outer: str
+) -> None:
+    path = tmp_path / "outer-tool-write.sqlite"
+    with TaxonomyMemory(path) as store, TaxonomyMemory(path) as observer:
+        store.ingest(["alpha"])
+        edit(store)
+        assign(store, items=(1,))
+        original = observer.exports_with_snapshot()
+
+        if outer == "read":
+            store.db.execute("BEGIN")
+            pinned = store.exports_with_snapshot()
+            # A read transaction must retain its WAL snapshot even when another
+            # connection commits new data.
+            edit(observer, names=("concurrent",))
+            after_caller = observer.exports_with_snapshot()
+            assert after_caller != pinned
+        else:
+            store.db.execute("BEGIN IMMEDIATE")
+            store.db.execute("UPDATE items SET reason=? WHERE item_id=1", ("caller-owned write",))
+            pinned = store.exports_with_snapshot()
+            assert observer.exports_with_snapshot() == original
+            after_caller = pinned if outer == "write_commit" else original
+
+        def attempt_write() -> Record:
+            if tool == "edit_categories":
+                return edit(store, names=("new category",))
+            if tool == "assign_items":
+                return assign(store, items=(1,))
+            return store.call_tool("review_control", {"action": "begin"})
+
+        with pytest.raises(MemoryConflict, match="existing SQLite transaction"):
+            attempt_write()
+        assert store.db.in_transaction
+        assert store.exports_with_snapshot() == pinned
+
+        # The original transaction owner, not the memory tool, decides what
+        # makes it to disk. After releasing it, the same public API is reusable.
+        if outer == "write_commit":
+            store.db.commit()
+        else:
+            store.db.rollback()
+        assert not store.db.in_transaction
+        assert store.exports_with_snapshot() == observer.exports_with_snapshot() == after_caller
+        result = attempt_write()
+        assert result == observer.snapshot()
+        assert not store.db.in_transaction
+
+
+@pytest.mark.parametrize("tool", [None, "edit_categories", "assign_items", "review_control"])
+def test_rejected_mutation_does_not_pin_caller_deferred_wal_snapshot(
+    tmp_path: Path, tool: str | None
+) -> None:
+    path = tmp_path / "deferred-guard.sqlite"
+    with TaxonomyMemory(path) as caller, TaxonomyMemory(path) as writer:
+        caller.ingest(["alpha"])
+        edit(caller)
+        assign(caller, items=(1,))
+        requests = {
+            "edit_categories": {
+                "expected_revision": 1,
+                "actions": [
+                    {
+                        "action": "create",
+                        "category_ids": [],
+                        "expected_versions": [],
+                        "categories": [{"name": "new", "definition": "synthetic"}],
+                        "evidence_ids": [1],
+                        "reason": "Synthetic mutation",
+                    }
+                ],
+            },
+            "assign_items": {
+                "expected_revision": 1,
+                "assignments": [
+                    {
+                        "item_id": 1,
+                        "category_id": 1,
+                        "category_version": 1,
+                        "reason": "Synthetic mutation",
+                    }
+                ],
+            },
+            "review_control": {"action": "begin"},
+        }
+        # Neither BEGIN DEFERRED nor in_transaction establishes a read snapshot.
+        caller.db.execute("BEGIN DEFERRED")
+        statements: list[str] = []
+        caller.db.set_trace_callback(statements.append)
+        try:
+            if tool is not None:
+                with pytest.raises(MemoryConflict, match="existing SQLite transaction"):
+                    caller.call_tool(tool, requests[tool])
+        finally:
+            caller.db.set_trace_callback(None)
+        assert caller.db.in_transaction
+
+        # This commit would invalidate a snapshot accidentally pinned by the
+        # rejected tool. With no tool call, the deferred write succeeds.
+        edit(writer, names=("concurrent commit",))
+        caller.db.execute("UPDATE items SET reason=? WHERE item_id=1", ("caller-owned write",))
+        caller.db.commit()
+        assert not caller.db.in_transaction
+        assert writer.exports()["assignments"][0]["reason"] == "caller-owned write"
+        assert statements == []
+
+
+@pytest.mark.parametrize("tool", ["edit_categories", "assign_items", "review_control"])
+def test_tool_write_guard_preserves_validation_without_reading_caller_transaction(
+    tmp_path: Path, tool: str
+) -> None:
+    with TaxonomyMemory(tmp_path / "deferred-uningested.sqlite") as store:
+        # Outside a caller-owned transaction, dataset validation is unchanged.
+        with pytest.raises(MemoryConflict, match="Call ingest first"):
+            store.call_tool(tool, {})
+        store.db.execute("BEGIN DEFERRED")
+        statements: list[str] = []
+        store.db.set_trace_callback(statements.append)
+        try:
+            # Non-object arguments still fail prior to the ownership check.
+            with pytest.raises(MemoryConflict, match="arguments must be an object"):
+                store.call_tool(tool, [])
+            # Dataset state must not be read to choose a different error from
+            # within the caller's as-yet unpinned transaction.
+            with pytest.raises(MemoryConflict, match="existing SQLite transaction"):
+                store.call_tool(tool, {})
+        finally:
+            store.db.set_trace_callback(None)
+        assert store.db.in_transaction
+        assert statements == []
+        store.db.rollback()
+
+
+def test_read_tools_keep_caller_deferred_wal_snapshot(tmp_path: Path) -> None:
+    path = tmp_path / "deferred-read-tools.sqlite"
+    with TaxonomyMemory(path) as writer, TaxonomyMemory(path) as reader:
+        writer.ingest(["alpha"])
+        edit(writer)
+        requests = [
+            ("memory_status", {}),
+            ("next_items", {"queue": "work"}),
+            ("search_memory", {"mode": "literal", "query": "alpha"}),
+            ("search_memory", {"mode": "fts", "query": "alpha"}),
+            ("read_categories", {}),
+        ]
+
+        def read_all() -> list[Record]:
+            return [reader.call_tool(name, arguments) for name, arguments in requests]
+
+        reader.db.execute("BEGIN DEFERRED")
+        before = read_all()
+        assign(writer, items=(1,))
+        edit(writer, names=("concurrent definition",))
+        assert read_all() == before
+        assert reader.db.in_transaction
+        reader.db.rollback()
+        after = read_all()
+        assert all(old != new for old, new in zip(before, after, strict=True))
+        assert not reader.db.in_transaction
