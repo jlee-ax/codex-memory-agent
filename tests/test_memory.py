@@ -949,3 +949,55 @@ def test_oversized_singleton_is_serialized_only_once(
         assert page["oversized"] is True
         assert len(page["rows"]) == 1
         assert dumps.call_count == 1
+
+
+@pytest.mark.parametrize("tool", ["edit_categories", "assign_items", "review_control"])
+@pytest.mark.parametrize("outer", ["read", "write_commit", "write_rollback"])
+def test_tool_write_rejects_caller_transaction_without_ending_it(
+    tmp_path: Path, tool: str, outer: str
+) -> None:
+    path = tmp_path / "outer-tool-write.sqlite"
+    with TaxonomyMemory(path) as store, TaxonomyMemory(path) as observer:
+        store.ingest(["alpha"])
+        edit(store)
+        assign(store, items=(1,))
+        original = observer.exports_with_snapshot()
+
+        if outer == "read":
+            store.db.execute("BEGIN")
+            pinned = store.exports_with_snapshot()
+            # A read transaction must retain its WAL snapshot even when another
+            # connection commits new data.
+            edit(observer, names=("concurrent",))
+            after_caller = observer.exports_with_snapshot()
+            assert after_caller != pinned
+        else:
+            store.db.execute("BEGIN IMMEDIATE")
+            store.db.execute("UPDATE items SET reason=? WHERE item_id=1", ("caller-owned write",))
+            pinned = store.exports_with_snapshot()
+            assert observer.exports_with_snapshot() == original
+            after_caller = pinned if outer == "write_commit" else original
+
+        def attempt_write() -> Record:
+            if tool == "edit_categories":
+                return edit(store, names=("new category",))
+            if tool == "assign_items":
+                return assign(store, items=(1,))
+            return store.call_tool("review_control", {"action": "begin"})
+
+        with pytest.raises(MemoryConflict, match="existing SQLite transaction"):
+            attempt_write()
+        assert store.db.in_transaction
+        assert store.exports_with_snapshot() == pinned
+
+        # The original transaction owner, not the memory tool, decides what
+        # makes it to disk. After releasing it, the same public API is reusable.
+        if outer == "write_commit":
+            store.db.commit()
+        else:
+            store.db.rollback()
+        assert not store.db.in_transaction
+        assert store.exports_with_snapshot() == observer.exports_with_snapshot() == after_caller
+        result = attempt_write()
+        assert result == observer.snapshot()
+        assert not store.db.in_transaction

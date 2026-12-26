@@ -452,6 +452,12 @@ class TaxonomyMemory:
                     arguments,
                 )
             case "edit_categories" | "assign_items" | "review_control":
+                # A tool owns its write transaction; reject before the SQLite
+                # connection context could roll back a caller-owned transaction.
+                require(
+                    not self.db.in_transaction,
+                    "Cannot modify memory inside an existing SQLite transaction",
+                )
                 with self.db:
                     self.db.execute("BEGIN IMMEDIATE")
                     state = self._state()
